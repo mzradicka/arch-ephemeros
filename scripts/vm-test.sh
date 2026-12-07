@@ -186,14 +186,19 @@ if [[ -z "$ISO" && $DOWNLOAD_ISO -eq 1 ]]; then
   fi
 fi
 
-if [[ -z "$ISO" ]]; then
+if [[ -z "$ISO" && "$MODE" != "disk" ]]; then
   usage >&2
   err "--mode $MODE needs --iso <path> (or --download-iso)"
   exit 2
 fi
-[[ -f "$ISO" ]] || { err "ISO not found: $ISO"; exit 1; }
+if [[ -n "$ISO" ]]; then
+  [[ -f "$ISO" ]] || { err "ISO not found: $ISO"; exit 1; }
+elif [[ "$MODE" == "disk" ]]; then
+  [[ -f "$DISK_ABS" ]] || { err "--mode disk without --iso requires existing disk: $DISK_ABS"; exit 1; }
+fi
 
-driver_args=("$DRIVER" "--mode" "$MODE" "--iso" "$ISO" "--disk" "$DISK_ABS" "--repo-root" "$REPO_ROOT")
+driver_args=("$DRIVER" "--mode" "$MODE" "--disk" "$DISK_ABS" "--repo-root" "$REPO_ROOT")
+[[ -n "$ISO" ]] && driver_args+=("--iso" "$ISO")
 (( NO_KVM )) && driver_args+=("--no-kvm")
 (( DIRECT_KERNEL )) && driver_args+=("--direct-kernel")
 (( KEEP_ARTIFACTS )) && driver_args+=("--keep-artifacts")

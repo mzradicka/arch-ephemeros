@@ -606,7 +606,6 @@ def _boot_installed_disk(
         kvm=kvm,
     )
     term = SerialSession(argv, use_pty=True)
-    term.start()
     return term
 
 
@@ -795,7 +794,7 @@ def _phase_installed_disk(**ctx: object) -> None:
     kvm = bool(ctx["kvm"])
 
     def open_guest() -> SerialSession:
-        term = _boot_installed_disk(
+        return _boot_installed_disk(
             disk_path=disk_path,
             ovmf_code=ovmf_code,
             ovmf_vars=ovmf_vars,
@@ -804,17 +803,14 @@ def _phase_installed_disk(**ctx: object) -> None:
             cpus=cpus,
             kvm=kvm,
         )
-        term.wait_ready(timeout=boot_timeout)
-        return term
 
     def reboot(term: SerialSession) -> None:
         term.send("sync\nsystemctl reboot\n")
         time.sleep(2.0)
-        term.close()
 
     # -- phase 4: layout ---------------------------------------------------
-    term = open_guest()
-    with term:
+    with open_guest() as term:
+        term.wait_ready(timeout=boot_timeout)
         print("vm-e2e[disk]: installed system booted", flush=True)
         mounts = term.run_cmd("mount | grep -E 'on /( |home|persist) ' ")
         for subvol in ("@live-root", "@live-home", "@persist"):
@@ -866,8 +862,8 @@ def _phase_installed_disk(**ctx: object) -> None:
         reboot(term)
 
     # fresh boot after the golden reset
-    term = open_guest()
-    with term:
+    with open_guest() as term:
+        term.wait_ready(timeout=boot_timeout)
         gone = term.run_cmd(
             "test -e /tmp/ephemeral_test -o -e " + home + "/ephemeral_home && echo PRESENT || echo GONE"
         )
@@ -887,8 +883,8 @@ def _phase_installed_disk(**ctx: object) -> None:
               on_fail="schedule-reset preset:dev-work failed")
         reboot(term)
 
-    term = open_guest()
-    with term:
+    with open_guest() as term:
+        term.wait_ready(timeout=boot_timeout)
         baseline = term.run_cmd("cat /persist/.state/active_baseline")
         if "preset:dev-work" not in baseline.stdout:
             raise HarnessError(
@@ -1001,8 +997,27 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
     elif args.mode == "disk":
         if args.iso is None:
-            print("--mode disk needs --iso (installer source)", file=sys.stderr)
-            return 2
+            if not args.disk.is_file():
+                print("--mode disk needs --iso or an existing --disk", file=sys.stderr)
+                return 2
+            ovmf_vars = args.disk.parent / "e2e-ovmf-vars.fd"
+            if not ovmf_vars.is_file():
+                make_ovmf_vars(args.ovmf_vars_template, ovmf_vars)
+            _phase_installed_disk(
+                disk_path=args.disk,
+                repo_root=repo_root,
+                ovmf_code=args.ovmf_code,
+                ovmf_vars=ovmf_vars,
+                memory_mb=args.memory_mb,
+                cpus=args.cpus,
+                kvm=kvm,
+                username="arch",
+                home="/home/arch",
+                work=args.disk.parent,
+                boot_timeout=300.0,
+                cmd_timeout=180.0,
+            )
+            return 0
         run_full_e2e(
             args.disk,
             repo_root,
