@@ -2,7 +2,7 @@ plans/
 build/
 releases/
 latest
-local/
+/local/
 secrets/
 work/
 account.yaml

@@ -477,6 +477,24 @@ def extract_kernel_from_iso(
     return Path(kernel), Path(initramfs)
 
 
+def _extract_archiso_options(iso_path: Path) -> str:
+    """Read ``options`` from ``loader/entries/01-archiso-linux.conf`` inside *iso_path*."""
+
+    bsdtar = shutil.which("bsdtar")
+    if bsdtar:
+        proc = subprocess.run(
+            [bsdtar, "-xf", str(iso_path), "-O", "loader/entries/01-archiso-linux.conf"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode == 0:
+            for line in proc.stdout.splitlines():
+                if line.strip().startswith("options "):
+                    return line.strip()[len("options "):].strip()
+    return "archisobasedir=arch"
+
+
 def mount_repo_share(term: SerialSession, *, dest: str = "/mnt_repo") -> SerialResult:
     """Mount the 9p ``ephemeros`` share at *dest* inside the guest."""
 
@@ -527,11 +545,12 @@ def run_iso_smoke(
 
     if direct_kernel:
         kernel, initrd = extract_kernel_from_iso(iso_path, work / "extract")
-        append = f"{KERNEL_CMDLINE_SERIAL} archiso_img_dev=cdrom"
+        iso_opts = _extract_archiso_options(iso_path)
+        append = f"{iso_opts} {KERNEL_CMDLINE_SERIAL}".strip()
 
     argv = build_qemu_argv(
         disk_path=None,
-        iso_path=None if direct_kernel else iso_path,
+        iso_path=iso_path,
         ovmf_code=ovmf_code,
         ovmf_vars=ovmf_vars,
         memory_mb=memory_mb,
@@ -608,6 +627,7 @@ def run_full_e2e(
     memory_mb: int = DEFAULT_MEMORY_MB,
     cpus: int = DEFAULT_CPUS,
     kvm: bool = True,
+    direct_kernel: bool = False,
     disk_size: str = "16G",
     username: str = "arch",
     boot_timeout: float = 300.0,
@@ -659,6 +679,7 @@ def run_full_e2e(
         memory_mb=memory_mb,
         cpus=cpus,
         kvm=kvm,
+        direct_kernel=direct_kernel,
         username=username,
         boot_timeout=boot_timeout,
         cmd_timeout=cmd_timeout,
@@ -705,6 +726,15 @@ def _phase_install(**ctx: object) -> None:
     username: str = str(ctx["username"])
     boot_timeout = float(ctx["boot_timeout"])  # type: ignore[arg-type]
     cmd_timeout = float(ctx["cmd_timeout"])  # type: ignore[arg-type]
+    direct_kernel = bool(ctx.get("direct_kernel", False))
+
+    kernel: Path | None = None
+    initrd: Path | None = None
+    append: str | None = None
+    if direct_kernel:
+        kernel, initrd = extract_kernel_from_iso(iso_path, disk_path.parent / "extract")
+        iso_opts = _extract_archiso_options(iso_path)
+        append = f"{iso_opts} {KERNEL_CMDLINE_SERIAL}".strip()
 
     argv = build_qemu_argv(
         disk_path=disk_path,
@@ -714,6 +744,9 @@ def _phase_install(**ctx: object) -> None:
         memory_mb=int(ctx["memory_mb"]),  # type: ignore[arg-type]
         cpus=int(ctx["cpus"]),  # type: ignore[arg-type]
         share_dir=repo_root,
+        kernel=kernel,
+        initrd=initrd,
+        append=append,
         kvm=bool(ctx["kvm"]),
     )
     print(f"vm-e2e[install]: {' '.join(argv)}", flush=True)
@@ -733,22 +766,11 @@ def _phase_install(**ctx: object) -> None:
             "--disk /dev/vda "
             f"--user {username} "
             "--bootloader systemd-boot "
+            "--vm-serial "
             "--unattended"
         )
         print(f"vm-e2e[install]: running bootstrap: {bootstrap}", flush=True)
         _must(term, bootstrap, on_fail="bootstrap.sh failed", timeout=1800.0)
-
-        # Serial autologin so the post-reboot checks can run unattended, and the
-        # console=ttyS0 cmdline is already appended by build-iso.sh entries.
-        serial_dir = "/mnt/etc/systemd/system/serial-getty@ttyS0.service.d"
-        _must(
-            term,
-            f"mkdir -p {serial_dir} && "
-            "printf '[Service]\\nExecStart=\\n"
-            "ExecStart=-/sbin/agetty --autologin root --keep-baud 115200,57600,38400,9600 %%I linux\\n' "
-            f"> {serial_dir}/autologin.conf",
-            on_fail="could not install serial-getty autologin drop-in",
-        )
 
         _must(term, "sync", on_fail="sync before shutdown failed")
         term.send("systemctl poweroff\n")
@@ -820,14 +842,16 @@ def _phase_installed_disk(**ctx: object) -> None:
         )
 
         # -- phase 6: live dotfile switch + reset (no reboot) --------------
-        apply = term.run_cmd(f"ephemeros-ctl dots apply --preset dev-work --no-reload")
+        apply = term.run_cmd(f"ephemeros-ctl --home-dir {home} dots apply --preset dev-work --no-reload")
         if not apply.ok:
-            print(f"vm-e2e[dots]: apply rc={apply.returncode}: {apply.stdout}", flush=True)
+            raise HarnessError(f"dots apply failed (rc={apply.returncode}): {apply.stdout}")
         link_probe = term.run_cmd(
             f"test -L {home}/.config/kitty/kitty.conf && echo LINKED || echo ABSENT"
         )
         print(f"vm-e2e[dots]: after apply link -> {link_probe.stdout.strip()}", flush=True)
-        reset = term.run_cmd("ephemeros-ctl dots reset --no-reload")
+        if "LINKED" not in link_probe.stdout:
+            raise HarnessError("dots apply did not create the expected kitty.conf symlink")
+        reset = term.run_cmd(f"ephemeros-ctl --home-dir {home} dots reset --no-reload")
         if not reset.ok:
             print(f"vm-e2e[dots]: reset rc={reset.returncode}: {reset.stdout}", flush=True)
         absent = term.run_cmd(
@@ -988,6 +1012,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             memory_mb=args.memory_mb,
             cpus=args.cpus,
             kvm=kvm,
+            direct_kernel=args.direct_kernel,
             keep_artifacts=args.keep_artifacts,
         )
     else:  # e2e
@@ -1003,6 +1028,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             memory_mb=args.memory_mb,
             cpus=args.cpus,
             kvm=kvm,
+            direct_kernel=args.direct_kernel,
             keep_artifacts=args.keep_artifacts,
         )
     return 0
