@@ -1,0 +1,18 @@
+#!/bin/bash
+
+build() {
+    add_binary btrfs
+    add_binary sort
+    add_module btrfs
+    add_runscript
+}
+
+help() {
+    cat <<HELPEOF
+This hook performs an early-boot reset of the ephemeral Btrfs subvolumes.
+The top-level volume (subvolid=5) is mounted before the real root, and the
+writable @live-root and @live-home subvolumes are replaced with snapshots of
+the selected golden baseline or preset. Nested subvolumes are removed
+deepest-first so the old live subvolumes can be deleted safely.
+HELPEOF
+}

@@ -1,0 +1,15 @@
+[Unit]
+Description=Prepare ephemeros persistent bind mount sources
+Documentation=https://github.com/arch-ephemeros/arch-ephemeros
+DefaultDependencies=no
+After=persist.mount
+Before=local-fs.target NetworkManager.service
+Requires=persist.mount
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/ephemeros-ctl persist prepare
+
+[Install]
+WantedBy=sysinit.target

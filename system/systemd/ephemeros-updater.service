@@ -1,0 +1,11 @@
+[Unit]
+Description=Update the ephemeros golden baseline offline
+Documentation=https://github.com/arch-ephemeros/arch-ephemeros
+After=network-online.target persist.mount
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/ephemeros-ctl update-golden --json
+Nice=10
+IOSchedulingClass=idle

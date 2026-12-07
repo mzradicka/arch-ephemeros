@@ -1,0 +1,183 @@
+#!/usr/bin/ash
+
+# Ephemeros early-boot ephemeral reset hook.
+# Replaces @live-root / @live-home with writable snapshots of the selected
+# baseline or preset before the real root is mounted.
+
+run_hook() {
+    mount_handler="ephemeros_mount_handler"
+}
+
+_ephemeros_log() {
+    if command -v msg >/dev/null 2>&1; then
+        msg "$*"
+    else
+        printf ':: %s\n' "$*"
+    fi
+}
+
+_ephemeros_unmount_top() {
+    umount /mnt_ephemeros_top 2>/dev/null || umount -l /mnt_ephemeros_top 2>/dev/null || true
+}
+
+# Delete a Btrfs subvolume together with every nested subvolume. Descendants
+# are sorted in reverse lexicographic order so that children (for example
+# @live-root/var/lib/machines) are removed before their parent. Requires the
+# top-level volume to be mounted at $_ephemeros_top.
+_delete_subvol_recursive() {
+    _ephemeros_del_path="$1"
+    _ephemeros_del_rel="$2"
+    _ephemeros_children=""
+
+    # Nothing to remove on a first boot that has no live subvolumes yet.
+    if [ ! -d "$_ephemeros_del_path" ]; then
+        return 0
+    fi
+
+    while IFS= read -r _ephemeros_line; do
+        case "$_ephemeros_line" in
+            *" path "*)
+                _ephemeros_child_rel="${_ephemeros_line##* path }"
+                _ephemeros_children="$_ephemeros_children$_ephemeros_child_rel
+"
+                ;;
+        esac
+    done <<_EPHEMEROS_SUBVOLUMES
+$(btrfs subvolume list -o "$_ephemeros_del_path" 2>/dev/null)
+_EPHEMEROS_SUBVOLUMES
+
+    for _ephemeros_child_rel in $(printf '%s' "$_ephemeros_children" | sort -r); do
+        case "$_ephemeros_child_rel" in
+            "$_ephemeros_del_rel"/*) _ephemeros_child="$_ephemeros_top/$_ephemeros_child_rel" ;;
+            *) _ephemeros_child="$_ephemeros_del_path/$_ephemeros_child_rel" ;;
+        esac
+        if [ ! -d "$_ephemeros_child" ]; then
+            _ephemeros_child="$_ephemeros_top/$_ephemeros_child_rel"
+        fi
+        [ -d "$_ephemeros_child" ] || continue
+        btrfs subvolume delete "$_ephemeros_child" >/dev/null 2>&1 || return 1
+    done
+
+    btrfs subvolume delete "$_ephemeros_del_path" >/dev/null 2>&1 || return 1
+    return 0
+}
+
+ephemeros_mount_handler() {
+    _ephemeros_top="/mnt_ephemeros_top"
+    _ephemeros_state=""
+    _ephemeros_target=""
+    _ephemeros_reset=""
+    _ephemeros_auto=""
+    _ephemeros_src_root=""
+    _ephemeros_src_home=""
+
+    # BusyBox does not preserve dotted kernel parameters in the environment,
+    # so parse /proc/cmdline directly.
+    for _ephemeros_arg in $(cat /proc/cmdline); do
+        case "$_ephemeros_arg" in
+            ephemeros.reset=*) _ephemeros_reset="${_ephemeros_arg#ephemeros.reset=}" ;;
+            ephemeros.auto=*) _ephemeros_auto="${_ephemeros_arg#ephemeros.auto=}" ;;
+        esac
+    done
+
+    _ephemeros_root="$(resolve_device "$root" "$rootdelay")"
+
+    if ! mkdir -p "$_ephemeros_top" 2>/dev/null; then
+        _ephemeros_log "ephemeros: cannot create $_ephemeros_top"
+        default_mount_handler "$1"
+        return
+    fi
+
+    if ! mount -t btrfs -o subvolid=5 "$_ephemeros_root" "$_ephemeros_top"; then
+        _ephemeros_log "ephemeros: cannot mount the btrfs top-level volume"
+        default_mount_handler "$1"
+        return
+    fi
+
+    _ephemeros_state="$_ephemeros_top/@persist/.state"
+
+    if [ -n "$_ephemeros_reset" ] && [ "$_ephemeros_reset" != "keep" ]; then
+        _ephemeros_target="$_ephemeros_reset"
+    elif [ -s "$_ephemeros_state/reset_target" ]; then
+        read -r _ephemeros_target < "$_ephemeros_state/reset_target"
+    else
+        _ephemeros_auto_file=""
+        if [ -s "$_ephemeros_state/auto_reset" ]; then
+            read -r _ephemeros_auto_file < "$_ephemeros_state/auto_reset"
+        fi
+        if [ "$_ephemeros_auto" = "1" ] || [ "$_ephemeros_auto_file" = "1" ]; then
+            if [ -s "$_ephemeros_state/default_reset_target" ]; then
+                read -r _ephemeros_target < "$_ephemeros_state/default_reset_target"
+            fi
+            [ -n "$_ephemeros_target" ] || _ephemeros_target="golden"
+        fi
+    fi
+
+    if [ -z "$_ephemeros_target" ] || [ "$_ephemeros_target" = "keep" ]; then
+        _ephemeros_unmount_top
+        default_mount_handler "$1"
+        return
+    fi
+
+    case "$_ephemeros_target" in
+        golden|plain)
+            _ephemeros_src_root="@golden-root"
+            _ephemeros_src_home="@golden-home"
+            ;;
+        preset:*)
+            # Preset names must match [a-z0-9][a-z0-9_-]*.
+            _ephemeros_preset="${_ephemeros_target#preset:}"
+            case "$_ephemeros_preset" in
+                ''|*[!a-z0-9_-]*)
+                    _ephemeros_log "ephemeros: invalid preset target '$_ephemeros_target'"
+                    ;;
+                [a-z0-9]*)
+                    _ephemeros_src_root="@presets/$_ephemeros_preset-root"
+                    _ephemeros_src_home="@presets/$_ephemeros_preset-home"
+                    ;;
+                *)
+                    _ephemeros_log "ephemeros: invalid preset target '$_ephemeros_target'"
+                    ;;
+            esac
+            ;;
+        *)
+            _ephemeros_log "ephemeros: unknown reset target '$_ephemeros_target'"
+            ;;
+    esac
+
+    if [ -z "$_ephemeros_src_root" ] || [ -z "$_ephemeros_src_home" ]; then
+        _ephemeros_unmount_top
+        default_mount_handler "$1"
+        return
+    fi
+
+    # Hard safety invariant: both baseline sources must exist before either of
+    # the live subvolumes is deleted.
+    if [ -d "$_ephemeros_top/$_ephemeros_src_root" ] && [ -d "$_ephemeros_top/$_ephemeros_src_home" ]; then
+        _ephemeros_reset_ok=1
+        _delete_subvol_recursive "$_ephemeros_top/@live-root" "@live-root" || _ephemeros_reset_ok=0
+        if [ "$_ephemeros_reset_ok" = "1" ]; then
+            _delete_subvol_recursive "$_ephemeros_top/@live-home" "@live-home" || _ephemeros_reset_ok=0
+        fi
+
+        if [ "$_ephemeros_reset_ok" = "1" ]; then
+            if btrfs subvolume snapshot "$_ephemeros_top/$_ephemeros_src_root" "$_ephemeros_top/@live-root" &&
+                btrfs subvolume snapshot "$_ephemeros_top/$_ephemeros_src_home" "$_ephemeros_top/@live-home"; then
+                # Only update the persisted state after both snapshots exist.
+                mkdir -p "$_ephemeros_top/@persist/.state" 2>/dev/null
+                printf '%s\n' "$_ephemeros_target" > "$_ephemeros_top/@persist/.state/active_baseline"
+                rm -f "$_ephemeros_top/@persist/.state/reset_target"
+                _ephemeros_log "ephemeros: live subvolumes reset from $_ephemeros_target"
+            else
+                _ephemeros_log "ephemeros: failed to create the live snapshots"
+            fi
+        else
+            _ephemeros_log "ephemeros: failed to delete the old live subvolumes"
+        fi
+    else
+        _ephemeros_log "ephemeros: baseline '$_ephemeros_target' is incomplete; refusing to reset"
+    fi
+
+    _ephemeros_unmount_top
+    default_mount_handler "$1"
+}

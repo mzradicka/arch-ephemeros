@@ -1,0 +1,12 @@
+[Unit]
+Description=Weekly ephemeros golden baseline update
+Documentation=https://github.com/arch-ephemeros/arch-ephemeros
+
+[Timer]
+OnCalendar=weekly
+Persistent=true
+RandomizedDelaySec=1h
+Unit=ephemeros-updater.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,12 @@
+[Unit]
+Description=Schedule an ephemeros session reset when the session ends
+Documentation=https://github.com/arch-ephemeros/arch-ephemeros
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/true
+ExecStop=/usr/local/bin/ephemeros-ctl schedule-reset --if-auto
+
+[Install]
+WantedBy=multi-user.target
