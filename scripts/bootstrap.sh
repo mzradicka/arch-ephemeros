@@ -1,0 +1,363 @@
+#!/usr/bin/env bash
+# bootstrap.sh -- unattended Arch + ephemeros host bootstrap from a live ISO.
+#
+# Partitions <disk> (512MiB FAT32 ESP + remaining Btrfs), creates the
+# @golden-root / @golden-home / @presets / @persist subvolume layout, pacstraps
+# a plain Arch + Hyprland base from the blueprint, installs arch-ephemeros into
+# /opt/arch-ephemeros inside the target, wires the mkinitcpio ephemeros hook,
+# installs the bootloader, generates @persist mount units and boot entries via
+# ephemeros-ctl, and snapshots the golden pair into @live-* plus a cached
+# preset. Run as root from an Arch ISO. --dry-run prints the full plan and
+# touches nothing. The script itself stores no credentials; user passwords are
+# only ever set interactively via passwd.
+set -euo pipefail
+
+SCRIPT_PATH="$(cd -- "$(dirname -- "${BASH_SOURCE[0]:-$0}")" >/dev/null 2>&1 && pwd)/$(basename -- "${BASH_SOURCE[0]:-$0}")"
+REPO_ROOT="$(dirname -- "$(dirname -- "$SCRIPT_PATH")")"
+
+DISK=""
+TARGET="/mnt"
+USERNAME="arch"
+SYSTEM_HOSTNAME="ephemeros"
+BOOTLOADER="systemd-boot"
+BLUEPRINT=""
+PRESET="plain-hyprland"
+AUTO_RESET=0
+UNATTENDED=0
+DRY_RUN=0
+
+FALLBACK_PACKAGES=(
+  base linux linux-firmware mkinitcpio systemd openssh
+  btrfs-progs networkmanager sudo polkit git github-cli
+  python python-yaml hyprland kitty
+)
+REQUIRED_PACKAGES=(
+  base linux linux-firmware mkinitcpio systemd
+  btrfs-progs networkmanager sudo polkit git github-cli
+  python python-yaml hyprland
+)
+
+usage() {
+  cat <<'EOF'
+Usage: scripts/bootstrap.sh [OPTIONS]
+
+Options:
+  --disk <dev>             Target disk to partition (required), e.g. /dev/vda.
+  --target <mount>         Install mount point (default: /mnt).
+  --user <name>            Primary user to create (default: arch).
+  --hostname <name>        Machine hostname (default: ephemeros).
+  --bootloader <system>    systemd-boot | limine (default: systemd-boot).
+  --blueprint <url|path>   Blueprint repo/dir providing base.yaml
+                           (default: bundled blueprint-template/).
+  --preset <name>          Preset to cache as a snapshot (default: plain-hyprland).
+  --auto-reset             Enable auto_reset=1 in @persist/.state/auto_reset.
+  --unattended             No interactive prompts (no passwd prompts).
+  --dry-run                Validate flags, print the full plan, exit 0.
+  -h, --help               Show this help and exit.
+
+Run from a booted Arch ISO as root. --disk is destructive: existing
+partitions on the target disk are overwritten.
+EOF
+}
+
+say() {
+  printf 'bootstrap: %s\n' "$*"
+}
+
+fail() {
+  printf 'bootstrap: error: %s\n' "$*" >&2
+  exit 1
+}
+
+# run <cmd...> executes the command, or only prints it in dry-run mode.
+run() {
+  if (( DRY_RUN )); then
+    printf 'bootstrap: [dry-run] %s\n' "$*"
+  else
+    "$@"
+  fi
+}
+
+# chrun <cmd...> runs a command inside the target via arch-chroot.
+chrun() {
+  run arch-chroot "$TARGET" "$@"
+}
+
+# ------------------------------------------------------------------ flags ---
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --disk)        [[ $# -ge 2 && -n "$2" ]] || fail "--disk requires a value"
+                   DISK="$2"; shift 2 ;;
+    --disk=*)      DISK="${1#*=}"; shift ;;
+    --target)      [[ $# -ge 2 && -n "$2" ]] || fail "--target requires a value"
+                   TARGET="$2"; shift 2 ;;
+    --target=*)    TARGET="${1#*=}"; shift ;;
+    --user)        [[ $# -ge 2 && -n "$2" ]] || fail "--user requires a value"
+                   USERNAME="$2"; shift 2 ;;
+    --user=*)      USERNAME="${1#*=}"; shift ;;
+    --hostname)    [[ $# -ge 2 && -n "$2" ]] || fail "--hostname requires a value"
+                   SYSTEM_HOSTNAME="$2"; shift 2 ;;
+    --hostname=*)  SYSTEM_HOSTNAME="${1#*=}"; shift ;;
+    --bootloader)  [[ $# -ge 2 && -n "$2" ]] || fail "--bootloader requires a value"
+                   BOOTLOADER="$2"; shift 2 ;;
+    --bootloader=*) BOOTLOADER="${1#*=}"; shift ;;
+    --blueprint)   [[ $# -ge 2 && -n "$2" ]] || fail "--blueprint requires a value"
+                   BLUEPRINT="$2"; shift 2 ;;
+    --blueprint=*) BLUEPRINT="${1#*=}"; shift ;;
+    --preset)      [[ $# -ge 2 && -n "$2" ]] || fail "--preset requires a value"
+                   PRESET="$2"; shift 2 ;;
+    --preset=*)    PRESET="${1#*=}"; shift ;;
+    --auto-reset)  AUTO_RESET=1; shift ;;
+    --unattended)  UNATTENDED=1; shift ;;
+    --dry-run)     DRY_RUN=1; shift ;;
+    -h|--help)     usage; exit 0 ;;
+    *)             usage >&2; fail "unknown option: $1" ;;
+  esac
+done
+
+# -------------------------------------------------------------- validation --
+
+[[ -n "$DISK" ]] || { usage >&2; fail "--disk is required (e.g. --disk /dev/vda)"; }
+[[ "${DISK:0:5}" == "/dev/" ]] || fail "--disk must be a device path under /dev (got: $DISK)"
+
+case "$BOOTLOADER" in
+  systemd-boot|limine) ;;
+  *) fail "invalid --bootloader '$BOOTLOADER' (expected systemd-boot or limine)" ;;
+esac
+
+[[ -n "$TARGET" && "${TARGET:0:1}" == "/" ]] || fail "--target must be an absolute path"
+TARGET="${TARGET%/}"
+[[ -n "$TARGET" ]] || TARGET="/"
+
+[[ "$USERNAME" =~ ^[a-z_][a-z0-9_-]*$ ]] || fail "invalid --user name: $USERNAME"
+[[ "$SYSTEM_HOSTNAME" =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?$ ]] ||
+  fail "invalid --hostname: $SYSTEM_HOSTNAME"
+[[ "$PRESET" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || fail "invalid --preset name: $PRESET"
+
+if (( ! DRY_RUN )); then
+  [[ "$(id -u)" -eq 0 ]] || fail "bootstrap must run as root (use the Arch ISO)"
+  [[ -b "$DISK" ]] || fail "--disk $DISK is not a block device"
+  for tool in parted mkfs.vfat mkfs.btrfs pacstrap arch-chroot mount blkid; do
+    command -v "$tool" >/dev/null 2>&1 || fail "required tool not found: $tool"
+  done
+  if ! (( UNATTENDED )); then
+    read -r -p "bootstrap: about to DESTROY partition tables on $DISK. Proceed? [y/N] " reply || reply="N"
+    [[ "${reply:-N}" =~ ^[Yy] ]] || fail "aborted by user"
+  fi
+fi
+
+# Partition device nodes: nvme0n1/mmcblk0 style names take a 'p' separator.
+if [[ "$DISK" =~ [0-9]$ ]]; then
+  ESP_PART="${DISK}p1"
+  ROOT_PART="${DISK}p2"
+else
+  ESP_PART="${DISK}1"
+  ROOT_PART="${DISK}2"
+fi
+
+# --------------------------------------------------------------- blueprint --
+
+BLUEPRINT_SRC="${BLUEPRINT:-$REPO_ROOT/blueprint-template}"
+BLUEPRINT_LOCAL="$BLUEPRINT_SRC"
+case "$BLUEPRINT_SRC" in
+  *://*|git@*)
+    say "blueprint is a URL; cloning it first"
+    BLUEPRINT_LOCAL="$TARGET/.ephemeros-blueprint-clone"
+    run rm -rf "$BLUEPRINT_LOCAL"
+    run git clone --depth 1 "$BLUEPRINT_SRC" "$BLUEPRINT_LOCAL"
+    ;;
+  *)
+    if (( ! DRY_RUN )); then
+      [[ -d "$BLUEPRINT_SRC" ]] || fail "blueprint path not found: $BLUEPRINT_SRC"
+    fi
+    ;;
+esac
+
+# collect_packages <base.yaml> prints the pacman package list (YAML first,
+# awk fallback, empty when neither yields anything).
+collect_packages() {
+  local yaml="$1"
+  local pkg
+  [[ -f "$yaml" ]] || return 0
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "$yaml" <<'PY' 2>/dev/null || true
+import sys
+try:
+    import yaml
+except Exception:
+    sys.exit(0)
+try:
+    data = yaml.safe_load(open(sys.argv[1], encoding="utf-8"))
+except Exception:
+    sys.exit(0)
+for pkg in ((data or {}).get("packages") or {}).get("pacman") or []:
+    print(pkg)
+PY
+    return 0
+  fi
+  awk '/^packages:[[:space:]]*$/{inp=1; next}
+       inp && /^[[:space:]]+pacman:/{sub=1; next}
+       inp && sub && /^[[:space:]]+-[[:space:]]+/{print $2; next}
+       inp && sub && /^[[:space:]]*[A-Za-z]/{exit}
+       inp && !sub && /^[^[:space:]]/{exit}' "$yaml"
+}
+
+PACKAGES=()
+while IFS= read -r pkg; do
+  [[ -n "$pkg" ]] && PACKAGES+=("$pkg")
+done < <(collect_packages "$BLUEPRINT_LOCAL/base.yaml")
+if ((${#PACKAGES[@]} == 0)); then
+  say "no packages parsed from blueprint; using minimal fallback set"
+  PACKAGES=("${FALLBACK_PACKAGES[@]}")
+fi
+for req in "${REQUIRED_PACKAGES[@]}"; do
+  found=0
+  for pkg in "${PACKAGES[@]}"; do
+    [[ "$pkg" == "$req" ]] && found=1 && break
+  done
+  (( found )) || PACKAGES+=("$req")
+done
+if [[ "$BOOTLOADER" == "limine" ]] && [[ ! " ${PACKAGES[*]} " == *" limine "* ]]; then
+  PACKAGES+=(limine)
+fi
+
+say "bootstrapping '$SYSTEM_HOSTNAME' user=$USERNAME disk=$DISK bootloader=$BOOTLOADER preset=$PRESET"
+say "packages: ${PACKAGES[*]}"
+if (( DRY_RUN )); then
+  say "dry-run: validating flags and printing the plan only"
+  ROOT_UUID="DRY-RUN-ROOT-UUID"
+else
+  ROOT_UUID=""
+fi
+
+# ------------------------------------------------------------ partitioning --
+
+say "partitioning $DISK: 512MiB FAT32 ESP + Btrfs root"
+run parted -s "$DISK" mklabel gpt
+run parted -s "$DISK" mkpart ephemeros-esp fat32 1MiB 513MiB
+run parted -s "$DISK" set 1 esp on
+run parted -s "$DISK" mkpart ephemeros-root 513MiB 100%
+run partprobe "$DISK"
+run udevadm settle
+
+run mkfs.vfat -F 32 -n EPHEMEROS "$ESP_PART"
+run mkfs.btrfs -f -L ephemeros "$ROOT_PART"
+
+# -------------------------------------------------------------- subvolumes --
+
+say "creating btrfs subvolumes @golden-root @golden-home @presets @persist"
+run mkdir -p "$TARGET"
+run mount -o subvol=/,compress=zstd:8,noatime "$ROOT_PART" "$TARGET"
+run btrfs subvolume create "$TARGET/@golden-root"
+run btrfs subvolume create "$TARGET/@golden-home"
+run btrfs subvolume create "$TARGET/@presets"
+run btrfs subvolume create "$TARGET/@persist"
+run umount "$TARGET"
+
+run mount -o subvol=@golden-root,compress=zstd:8,noatime "$ROOT_PART" "$TARGET"
+run mkdir -p "$TARGET/boot" "$TARGET/home" "$TARGET/persist"
+run mount "$ESP_PART" "$TARGET/boot"
+run mount -o subvol=@golden-home,compress=zstd:8,noatime "$ROOT_PART" "$TARGET/home"
+run mount -o subvol=@persist,compress=zstd:8,noatime "$ROOT_PART" "$TARGET/persist"
+
+# ------------------------------------------------------------- base install -
+
+say "pacstrap into $TARGET"
+run pacstrap -K "$TARGET" "${PACKAGES[@]}"
+
+# ---------------------------------------------------------- system config ---
+
+chrun /usr/bin/sh -c "echo '$SYSTEM_HOSTNAME' > /etc/hostname"
+chrun /usr/bin/sh -c "echo 'LANG=en_US.UTF-8' > /etc/locale.conf"
+chrun /usr/bin/sh -c "echo 'KEYMAP=us' > /etc/vconsole.conf"
+chrun /usr/bin/sh -c "sed -i 's/#en_US.UTF-8 UTF-8/en_US.UTF-8 UTF-8/' /etc/locale.gen && locale-gen"
+chrun /usr/bin/sh -c "ln -sf /usr/share/zoneinfo/UTC /etc/localtime"
+say "creating user $USERNAME (wheel)"
+chrun useradd -m -G wheel -s /usr/bin/bash "$USERNAME"
+if (( ! DRY_RUN && ! UNATTENDED )); then
+  say "setting passwords interactively (nothing is stored by this script)"
+  chrun passwd "$USERNAME"
+  chrun passwd root
+fi
+chrun /usr/bin/sh -c "echo '%wheel ALL=(ALL:ALL) ALL' > /etc/sudoers.d/wheel"
+chrun /usr/bin/sh -c "chmod 0440 /etc/sudoers.d/wheel"
+
+# ----------------------------------------------------- ephemeros install ----
+
+say "installing arch-ephemeros into $TARGET/opt/arch-ephemeros"
+run mkdir -p "$TARGET/opt/arch-ephemeros"
+run /usr/bin/sh -c "cp -a '$REPO_ROOT/src' '$REPO_ROOT/pyproject.toml' '$REPO_ROOT/system' '$REPO_ROOT/blueprint-template' '$TARGET/opt/arch-ephemeros/'"
+chrun /usr/bin/sh -c "python3 -m venv --system-site-packages /opt/arch-ephemeros/.venv"
+chrun /opt/arch-ephemeros/.venv/bin/pip install --no-build-isolation /opt/arch-ephemeros
+chrun ln -sfn /opt/arch-ephemeros/.venv/bin/ephemeros-ctl /usr/local/bin/ephemeros-ctl
+chrun ln -sfn /opt/arch-ephemeros/.venv/bin/ephemeros-ui /usr/local/bin/ephemeros-ui
+chrun install -Dm644 /opt/arch-ephemeros/system/polkit/org.ephemeros.ctl.policy /usr/share/polkit-1/actions/org.ephemeros.ctl.policy
+chrun install -Dm644 /opt/arch-ephemeros/system/desktop/ephemeros-ui.desktop /usr/share/applications/ephemeros-ui.desktop
+chrun /usr/bin/sh -c 'for u in /opt/arch-ephemeros/system/systemd/*.service /opt/arch-ephemeros/system/systemd/*.timer; do install -Dm644 "$u" "/etc/systemd/system/${u##*/}"; done'
+
+# ------------------------------------------------------- mkinitcpio hook ----
+
+say "installing the ephemeros mkinitcpio hook"
+chrun install -Dm644 /opt/arch-ephemeros/system/mkinitcpio/install/ephemeros /etc/initcpio/install/ephemeros
+chrun install -Dm755 /opt/arch-ephemeros/system/mkinitcpio/hooks/ephemeros /etc/initcpio/hooks/ephemeros
+chrun sed -i '/HOOKS=/ { /ephemeros/! s/ filesystems/ ephemeros filesystems/ }' /etc/mkinitcpio.conf
+chrun mkinitcpio -P
+
+# -------------------------------------------------------------- bootloader --
+
+if [[ "$BOOTLOADER" == "systemd-boot" ]]; then
+  say "installing systemd-boot to the ESP"
+  chrun bootctl --esp-path=/boot --no-variables install
+  chrun /usr/bin/sh -c "mkdir -p /boot/loader && printf 'default ephemeros-live.conf\ntimeout 5\n' > /boot/loader/loader.conf"
+else
+  say "installing limine to $DISK"
+  chrun limine install --uefi "$DISK" "$ESP_PART"
+  chrun limine install --bios "$DISK"
+  chrun limine deploy --runtime-dir=/boot
+fi
+
+# -------------------------------------------- persist state + blueprint -----
+
+say "seeding @persist with the blueprint + state directory"
+run mkdir -p "$TARGET/persist/.state" "$TARGET/persist/blueprint"
+run cp -a "$BLUEPRINT_LOCAL/." "$TARGET/persist/blueprint/"
+if (( AUTO_RESET )); then
+  run /usr/bin/sh -c "printf '1\n' > '$TARGET/persist/.state/auto_reset'"
+  run /usr/bin/sh -c "printf 'preset:%s\n' '$PRESET' > '$TARGET/persist/.state/default_reset_target'"
+fi
+if (( ! DRY_RUN )); then
+  ROOT_UUID="$(blkid -s UUID -o value "$ROOT_PART")"
+fi
+run /usr/bin/sh -c "printf '%s\n' '$ROOT_UUID' > '$TARGET/persist/.state/root_uuid'"
+
+chrun /usr/local/bin/ephemeros-ctl persist sync --root-uuid "$ROOT_UUID"
+chrun /usr/local/bin/ephemeros-ctl bootloader sync --type "$BOOTLOADER" --root-uuid "$ROOT_UUID"
+chrun systemctl daemon-reload
+chrun systemctl enable persist.mount NetworkManager.service
+chrun systemctl enable ephemeros-persist-prepare.service ephemeros-session-reset.service
+chrun systemctl enable ephemeros-updater.timer
+chrun systemctl set-default multi-user.target
+
+# --------------------------------------------------------------- snapshots --
+
+say "snapshotting @golden-root -> @live-root and @golden-home -> @live-home"
+TOP_AUX="$TARGET/.ephemeros-top"
+run mkdir -p "$TOP_AUX"
+run mount -o subvol=/ "$ROOT_PART" "$TOP_AUX"
+run btrfs subvolume snapshot "$TOP_AUX/@golden-root" "$TOP_AUX/@live-root"
+run btrfs subvolume snapshot "$TOP_AUX/@golden-home" "$TOP_AUX/@live-home"
+run btrfs subvolume snapshot "$TOP_AUX/@golden-root" "$TOP_AUX/@presets/$PRESET-root"
+run btrfs subvolume snapshot "$TOP_AUX/@golden-home" "$TOP_AUX/@presets/$PRESET-home"
+run umount "$TOP_AUX"
+run rmdir "$TOP_AUX"
+
+# ----------------------------------------------------------------- finish ---
+
+if (( DRY_RUN )); then
+  say "dry-run complete; no partitions were touched"
+  exit 0
+fi
+
+run /usr/bin/sh -c "echo 'root = $ROOT_PART, golden = @golden-*, live = @live-*' > '$TARGET/etc/ephemeros-bootstrap.info'"
+say "bootstrap complete. Review, then: umount -R $TARGET && reboot"
