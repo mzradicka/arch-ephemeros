@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Mapping, Sequence
 
 from ephemeros.btrfs import (
+    DEFAULT_GRUB_D_DIR,
     LIMINE_BEGIN,
     LIMINE_END,
     MANAGED_HEADER,
@@ -857,6 +858,165 @@ class BootloaderTests(unittest.TestCase):
         with self.assertRaises(BtrfsError) as ctx:
             sync_bootloader_entries("auto", self.boot, "U", [])
         self.assertEqual(ctx.exception.code, "BOOTLOADER_NOT_FOUND")
+
+    # --- grub --------------------------------------------------------------
+    def test_auto_detects_grub_dir(self) -> None:
+        (self.boot / "grub").mkdir()
+        written = sync_bootloader_entries("auto", self.boot, "U", [])
+        self.assertEqual(written, [self.boot / "grub" / "ephemeros.cfg"])
+
+    def test_auto_detects_grub_cfg(self) -> None:
+        (self.boot / "grub").mkdir()
+        (self.boot / "grub" / "grub.cfg").write_text("# existing\n")
+        sync_bootloader_entries("auto", self.boot, "U", [])
+        self.assertTrue((self.boot / "grub" / "ephemeros.cfg").exists())
+
+    def test_auto_detects_efi_grub(self) -> None:
+        (self.boot / "EFI" / "GRUB").mkdir(parents=True)
+        sync_bootloader_entries("auto", self.boot, "U", [])
+        self.assertTrue((self.boot / "grub" / "ephemeros.cfg").exists())
+
+    def test_auto_detects_efi_arch(self) -> None:
+        (self.boot / "EFI" / "arch").mkdir(parents=True)
+        sync_bootloader_entries("auto", self.boot, "U", [])
+        self.assertTrue((self.boot / "grub" / "ephemeros.cfg").exists())
+
+    def test_auto_systemd_boot_precedes_grub(self) -> None:
+        (self.boot / "loader").mkdir()
+        (self.boot / "grub").mkdir()
+        sync_bootloader_entries("auto", self.boot, "U", [])
+        self.assertTrue((self.boot / "loader" / "entries/ephemeros-live.conf").exists())
+        self.assertFalse((self.boot / "grub" / "ephemeros.cfg").exists())
+
+    def test_grub_entries_content(self) -> None:
+        (self.boot / "intel-ucode.img").write_text("ucode")
+        (self.boot / "amd-ucode.img").write_text("ucode")
+
+        written = sync_bootloader_entries(
+            "grub", self.boot, "GRUB-UUID", ["work", "play"], auto_reset=True
+        )
+        cfg = self.boot / "grub" / "ephemeros.cfg"
+        self.assertEqual(written, [cfg])
+        text = cfg.read_text()
+
+        self.assertTrue(text.startswith(MANAGED_HEADER))
+        self.assertIn(
+            'if [ -f "${prefix}/ephemeros-theme.cfg" ]; then '
+            'source "${prefix}/ephemeros-theme.cfg"; fi',
+            text,
+        )
+        self.assertIn(
+            'menuentry "Arch Ephemeros (live, ephemeral)" '
+            "--class arch --class ephemeros --class golden",
+            text,
+        )
+        self.assertIn(
+            'menuentry "Arch Ephemeros (reset to golden)" '
+            "--class arch --class ephemeros --class golden",
+            text,
+        )
+        self.assertIn(
+            'menuentry "Arch Ephemeros (reset to preset work)" '
+            "--class arch --class ephemeros --class preset-work",
+            text,
+        )
+        self.assertIn(
+            'menuentry "Arch Ephemeros (reset to preset play)" '
+            "--class arch --class ephemeros --class preset-play",
+            text,
+        )
+        self.assertIn("insmod btrfs", text)
+        self.assertIn("search --no-floppy --file --set=root /vmlinuz-linux", text)
+        self.assertIn(
+            "linux /vmlinuz-linux root=UUID=GRUB-UUID rootflags=subvol=@live-root rw",
+            text,
+        )
+        self.assertIn("initrd /intel-ucode.img", text)
+        self.assertIn("initrd /amd-ucode.img", text)
+        self.assertIn("initrd /initramfs-linux.img", text)
+        self.assertIn("ephemeros.reset=golden", text)
+        self.assertIn("ephemeros.auto=1", text)
+        self.assertIn("ephemeros.reset=preset:work", text)
+        self.assertIn("ephemeros.reset=preset:play", text)
+
+        live_block = text.split('menuentry "Arch Ephemeros (reset to golden)"')[0]
+        self.assertNotIn("ephemeros.reset=", live_block)
+        self.assertNotIn("ephemeros.auto=", live_block)
+
+    def test_grub_no_microcode(self) -> None:
+        sync_bootloader_entries("grub", self.boot, "U", [])
+        text = (self.boot / "grub" / "ephemeros.cfg").read_text()
+        self.assertNotIn("ucode", text)
+        self.assertIn("initrd /initramfs-linux.img", text)
+
+    def test_grub_stale_preset_replaced(self) -> None:
+        sync_bootloader_entries("grub", self.boot, "U", ["old"])
+        sync_bootloader_entries("grub", self.boot, "U", ["work"])
+        text = (self.boot / "grub" / "ephemeros.cfg").read_text()
+        self.assertNotIn("preset:old", text)
+        self.assertNotIn("reset to preset old", text)
+        self.assertIn("preset:work", text)
+
+    def test_grub_rejects_bad_preset(self) -> None:
+        with self.assertRaises(BtrfsError) as ctx:
+            sync_bootloader_entries("grub", self.boot, "U", ["Bad Name"])
+        self.assertEqual(ctx.exception.code, "INVALID_RESET_TARGET")
+        self.assertFalse((self.boot / "grub" / "ephemeros.cfg").exists())
+
+    def test_grub_d_script_written_for_grub_etc_dir(self) -> None:
+        etc = self.boot / "etc-grub.d"
+        written = sync_bootloader_entries("grub", self.boot, "U", [], grub_etc_dir=etc)
+        script = etc / "42_ephemeros"
+        self.assertEqual(written, [self.boot / "grub" / "ephemeros.cfg", script])
+        self.assertEqual(stat.S_IMODE(script.stat().st_mode), 0o755)
+        body = script.read_text()
+        self.assertTrue(body.startswith("#!/bin/sh"))
+        self.assertIn(MANAGED_HEADER, body)
+        self.assertIn('source "${prefix}/ephemeros.cfg"', body)
+
+    def test_grub_rootless_skips_default_grub_d(self) -> None:
+        from unittest import mock
+
+        from ephemeros import btrfs as btrfs_module
+
+        paths: list[Path] = []
+        original = btrfs_module.atomic_write_text
+
+        def spy(path: Path, content: str, **kwargs: object) -> None:
+            paths.append(Path(path))
+            original(path, content, **kwargs)
+
+        with mock.patch.object(btrfs_module, "atomic_write_text", spy):
+            written = sync_bootloader_entries("grub", self.boot, "U", ["work"])
+
+        self.assertEqual(written, [self.boot / "grub" / "ephemeros.cfg"])
+        self.assertEqual(paths, [self.boot / "grub" / "ephemeros.cfg"])
+        self.assertFalse(any(str(p).startswith(str(DEFAULT_GRUB_D_DIR)) for p in paths))
+
+    def test_grub_runs_mkconfig_when_runner_given(self) -> None:
+        runner = FakeRunner()
+        sync_bootloader_entries("grub", self.boot, "U", [], runner=runner)
+        self.assertEqual(
+            runner.history[-1],
+            ("grub-mkconfig", "-o", str(self.boot / "grub" / "grub.cfg")),
+        )
+
+    def test_grub_skips_mkconfig_when_disabled(self) -> None:
+        runner = FakeRunner()
+        sync_bootloader_entries(
+            "grub", self.boot, "U", [], runner=runner, run_mkconfig=False
+        )
+        self.assertEqual(runner.history, [])
+
+    def test_grub_mkconfig_without_runner_is_noop(self) -> None:
+        written = sync_bootloader_entries("grub", self.boot, "U", [], run_mkconfig=True)
+        self.assertEqual(written, [self.boot / "grub" / "ephemeros.cfg"])
+
+    def test_grub_mkconfig_failure_propagates(self) -> None:
+        target = str(self.boot / "grub" / "grub.cfg")
+        runner = FakeRunner({f"grub-mkconfig -o {target}": (1, "", "boom")})
+        with self.assertRaises(CommandError):
+            sync_bootloader_entries("grub", self.boot, "U", [], runner=runner)
 
 
 # --------------------------------------------------------------------------

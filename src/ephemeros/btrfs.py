@@ -46,6 +46,7 @@ __all__ = [
     "MANAGED_HEADER",
     "LIMINE_BEGIN",
     "LIMINE_END",
+    "DEFAULT_GRUB_D_DIR",
     "UNSAFE_SYSTEM_ROOTS",
     "BtrfsError",
     "SubvolumeInfo",
@@ -80,6 +81,7 @@ PERSIST_SUBVOL = "@persist"
 MANAGED_HEADER = "# Managed by arch-ephemeros"
 LIMINE_BEGIN = "# BEGIN EPHEMEROS MANAGED ENTRIES"
 LIMINE_END = "# END EPHEMEROS MANAGED ENTRIES"
+DEFAULT_GRUB_D_DIR = Path("/etc/grub.d")
 
 UNSAFE_SYSTEM_ROOTS: frozenset[str] = frozenset(
     {"/", "/boot", "/etc", "/usr", "/var", "/persist", "/dev", "/proc", "/sys"}
@@ -876,7 +878,7 @@ def generate_systemd_mount_units(
 # bootloader entries
 # --------------------------------------------------------------------------
 
-Bootloader = Literal["auto", "systemd-boot", "limine"]
+Bootloader = Literal["auto", "systemd-boot", "limine", "grub"]
 
 
 def _detect_bootloader(boot_dir: Path) -> str:
@@ -889,6 +891,13 @@ def _detect_bootloader(boot_dir: Path) -> str:
         return "limine"
     if (boot / "loader").exists():
         return "systemd-boot"
+    if (
+        (boot / "grub" / "grub.cfg").exists()
+        or (boot / "grub").is_dir()
+        or (boot / "EFI" / "GRUB").exists()
+        or (boot / "EFI" / "arch").exists()
+    ):
+        return "grub"
     raise BtrfsError(
         f"no supported bootloader detected under {boot}",
         code="BOOTLOADER_NOT_FOUND",
@@ -1094,20 +1103,123 @@ def _sync_limine(
     return [conf]
 
 
+_GRUB_THEME_INCLUDE = (
+    'if [ -f "${prefix}/ephemeros-theme.cfg" ]; then '
+    'source "${prefix}/ephemeros-theme.cfg"; fi'
+)
+
+_GRUB_D_SCRIPT = "\n".join(
+    [
+        "#!/bin/sh",
+        MANAGED_HEADER,
+        "echo 'source \"${prefix}/ephemeros.cfg\"'",
+        "",
+    ]
+)
+
+
+def _grub_menu_entry(
+    *,
+    title: str,
+    classes: Sequence[str],
+    root_uuid: str,
+    microcode: Sequence[str],
+    reset: str | None,
+    auto_reset: bool,
+) -> str:
+    class_args = " ".join(f"--class {name}" for name in classes)
+    lines = [f'menuentry "{title}" {class_args} {{']
+    lines.append("    insmod btrfs")
+    lines.append("    search --no-floppy --file --set=root /vmlinuz-linux")
+    lines.append(f"    linux /vmlinuz-linux {_live_options(root_uuid, reset, auto_reset)}")
+    for name in microcode:
+        lines.append(f"    initrd /{name}")
+    lines.append("    initrd /initramfs-linux.img")
+    lines.append("}")
+    return "\n".join(lines)
+
+
+def _sync_grub(
+    boot_dir: Path,
+    root_uuid: str,
+    presets: Sequence[str],
+    auto_reset: bool,
+    *,
+    runner: CommandRunner | None,
+    grub_etc_dir: Path | None,
+    run_mkconfig: bool,
+) -> list[Path]:
+    boot = Path(boot_dir)
+    names = _validate_preset_names(presets)
+    microcode = _detect_microcode(boot)
+
+    entries = [
+        _grub_menu_entry(
+            title="Arch Ephemeros (live, ephemeral)",
+            classes=("arch", "ephemeros", "golden"),
+            root_uuid=root_uuid,
+            microcode=microcode,
+            reset=None,
+            auto_reset=False,
+        ),
+        _grub_menu_entry(
+            title="Arch Ephemeros (reset to golden)",
+            classes=("arch", "ephemeros", "golden"),
+            root_uuid=root_uuid,
+            microcode=microcode,
+            reset="golden",
+            auto_reset=auto_reset,
+        ),
+    ]
+    for name in names:
+        entries.append(
+            _grub_menu_entry(
+                title=f"Arch Ephemeros (reset to preset {name})",
+                classes=("arch", "ephemeros", f"preset-{name}"),
+                root_uuid=root_uuid,
+                microcode=microcode,
+                reset=f"preset:{name}",
+                auto_reset=auto_reset,
+            )
+        )
+
+    cfg = boot / "grub" / "ephemeros.cfg"
+    text = "\n".join([MANAGED_HEADER, _GRUB_THEME_INCLUDE, "", "\n\n".join(entries), ""])
+    atomic_write_text(cfg, text)
+    written: list[Path] = [cfg]
+
+    if grub_etc_dir is not None or boot == Path("/boot"):
+        etc_dir = Path(grub_etc_dir) if grub_etc_dir is not None else DEFAULT_GRUB_D_DIR
+        script = etc_dir / "42_ephemeros"
+        atomic_write_text(script, _GRUB_D_SCRIPT, mode=0o755)
+        written.append(script)
+
+    if runner is not None and run_mkconfig:
+        runner.run(["grub-mkconfig", "-o", str(boot / "grub" / "grub.cfg")], check=True)
+
+    return written
+
+
 def sync_bootloader_entries(
-    bootloader: Literal["auto", "systemd-boot", "limine"],
+    bootloader: Bootloader,
     boot_dir: Path,
     root_uuid: str,
     presets: Sequence[str],
     *,
     auto_reset: bool = False,
+    runner: CommandRunner | None = None,
+    grub_etc_dir: Path | None = None,
+    run_mkconfig: bool = True,
 ) -> list[Path]:
     """Generate or refresh the boot menu entries for the ephemeros layouts.
 
-    ``auto`` probes *boot_dir* for an existing limine or systemd-boot install.
-    systemd-boot entries are regenerated wholesale (with microcode detection and
-    stale preset cleanup); limine entries are written into a managed block so any
-    user-defined boot entries outside the markers are preserved.
+    ``auto`` probes *boot_dir* for an existing limine, systemd-boot or grub
+    install. systemd-boot entries are regenerated wholesale (with microcode
+    detection and stale preset cleanup); limine entries are written into a
+    managed block so any user-defined boot entries outside the markers are
+    preserved. grub gets a standalone ``grub/ephemeros.cfg`` sourced via a
+    ``42_ephemeros`` grub.d snippet, optionally followed by ``grub-mkconfig``
+    through *runner*.
     """
 
     boot = Path(boot_dir)
@@ -1117,6 +1229,16 @@ def sync_bootloader_entries(
         return _sync_systemd_boot(boot, root_uuid, list(presets), auto_reset)
     if kind == "limine":
         return _sync_limine(boot, root_uuid, list(presets), auto_reset)
+    if kind == "grub":
+        return _sync_grub(
+            boot,
+            root_uuid,
+            list(presets),
+            auto_reset,
+            runner=runner,
+            grub_etc_dir=grub_etc_dir,
+            run_mkconfig=run_mkconfig,
+        )
     raise BtrfsError(
         f"unsupported bootloader {bootloader!r}",
         code="BOOTLOADER_NOT_FOUND",
