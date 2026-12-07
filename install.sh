@@ -154,9 +154,17 @@ if [[ "$(id -u)" -eq 0 ]]; then
     /usr/share/applications/ephemeros-ui.desktop
   shopt -s nullglob
   for unit in "$SOURCE_DIR"/system/systemd/*.service "$SOURCE_DIR"/system/systemd/*.timer; do
-    run install -Dm644 "$unit" "/etc/systemd/system/$(basename -- "$unit")"
+    base_unit="$(basename -- "$unit")"
+    if [[ "$base_unit" == "ephemeros-initrd-reset.service" ]]; then
+      run install -Dm644 "$unit" "/usr/lib/systemd/system/$base_unit"
+    else
+      run install -Dm644 "$unit" "/etc/systemd/system/$base_unit"
+    fi
   done
   shopt -u nullglob
+  run install -Dm644 "$SOURCE_DIR/system/mkinitcpio/install/ephemeros" /etc/initcpio/install/ephemeros
+  run install -Dm755 "$SOURCE_DIR/system/mkinitcpio/hooks/ephemeros" /etc/initcpio/hooks/ephemeros
+  run install -Dm755 "$SOURCE_DIR/system/mkinitcpio/ephemeros-initrd-reset" /usr/bin/ephemeros-initrd-reset
   run systemctl daemon-reload
   run systemctl enable ephemeros-persist-prepare.service ephemeros-updater.timer
 else

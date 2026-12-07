@@ -13,6 +13,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 INSTALL_SCRIPT = ROOT / "system/mkinitcpio/install/ephemeros"
 HOOK_SCRIPT = ROOT / "system/mkinitcpio/hooks/ephemeros"
+INITRD_RESET_SCRIPT = ROOT / "system/mkinitcpio/ephemeros-initrd-reset"
 SYSTEMD_DIR = ROOT / "system/systemd"
 POLICY_FILE = ROOT / "system/polkit/org.ephemeros.ctl.policy"
 
@@ -94,12 +95,25 @@ class MkinitcpioArtifactTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which("bash"), "bash is required")
     def test_shell_scripts_parse_with_bash(self) -> None:
         result = subprocess.run(
-            ["bash", "-n", str(INSTALL_SCRIPT), str(HOOK_SCRIPT)],
+            ["bash", "-n", str(INSTALL_SCRIPT), str(HOOK_SCRIPT), str(INITRD_RESET_SCRIPT)],
             capture_output=True,
             text=True,
             check=False,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_initrd_systemd_reset_unit_and_wrapper(self) -> None:
+        wrapper = INITRD_RESET_SCRIPT.read_text(encoding="utf-8")
+        self.assertIn(". /hooks/ephemeros", wrapper)
+        self.assertIn("ephemeros_mount_handler", wrapper)
+        unit = SYSTEMD_DIR / "ephemeros-initrd-reset.service"
+        self.assertTrue(unit.is_file())
+        parser = configparser.ConfigParser(interpolation=None, strict=True)
+        parser.optionxform = str
+        parser.read_string(unit.read_text(encoding="utf-8"))
+        self.assertEqual(parser["Unit"]["ConditionPathExists"], "/etc/initrd-release")
+        self.assertEqual(parser["Unit"]["Before"], "sysroot.mount initrd-root-fs.target")
+        self.assertEqual(parser["Service"]["ExecStart"], "/usr/bin/ephemeros-initrd-reset")
 
 
 class SystemdUnitTests(unittest.TestCase):

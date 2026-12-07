@@ -5,6 +5,16 @@ build() {
     add_binary sort
     add_module btrfs
     add_runscript
+    if declare -F add_systemd_unit >/dev/null 2>&1; then
+        add_binary blkid
+        add_binary mkdir
+        add_binary rm
+        add_binary cat
+        add_binary sleep
+        if add_systemd_unit ephemeros-initrd-reset.service; then
+            add_symlink /etc/systemd/system/initrd-root-fs.target.wants/ephemeros-initrd-reset.service /usr/lib/systemd/system/ephemeros-initrd-reset.service
+        fi
+    fi
 }
 
 help() {

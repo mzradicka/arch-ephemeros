@@ -1,0 +1,17 @@
+[Unit]
+Description=Arch Ephemeros Early-Boot Btrfs Live Reset
+DefaultDependencies=no
+ConditionPathExists=/etc/initrd-release
+After=initrd-root-device.target
+Requires=initrd-root-device.target
+Before=sysroot.mount initrd-root-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+StandardOutput=journal+console
+StandardError=journal+console
+ExecStart=/usr/bin/ephemeros-initrd-reset
+
+[Install]
+WantedBy=initrd-root-fs.target

@@ -299,13 +299,15 @@ chrun ln -sfn /opt/arch-ephemeros/.venv/bin/ephemeros-ctl /usr/local/bin/ephemer
 chrun ln -sfn /opt/arch-ephemeros/.venv/bin/ephemeros-ui /usr/local/bin/ephemeros-ui
 chrun install -Dm644 /opt/arch-ephemeros/system/polkit/org.ephemeros.ctl.policy /usr/share/polkit-1/actions/org.ephemeros.ctl.policy
 chrun install -Dm644 /opt/arch-ephemeros/system/desktop/ephemeros-ui.desktop /usr/share/applications/ephemeros-ui.desktop
-chrun /usr/bin/sh -c 'for u in /opt/arch-ephemeros/system/systemd/*.service /opt/arch-ephemeros/system/systemd/*.timer; do install -Dm644 "$u" "/etc/systemd/system/${u##*/}"; done'
+chrun /usr/bin/sh -c 'for u in /opt/arch-ephemeros/system/systemd/*.service /opt/arch-ephemeros/system/systemd/*.timer; do [ "${u##*/}" = "ephemeros-initrd-reset.service" ] || install -Dm644 "$u" "/etc/systemd/system/${u##*/}"; done'
 
 # ------------------------------------------------------- mkinitcpio hook ----
 
 say "installing the ephemeros mkinitcpio hook"
 chrun install -Dm644 /opt/arch-ephemeros/system/mkinitcpio/install/ephemeros /etc/initcpio/install/ephemeros
 chrun install -Dm755 /opt/arch-ephemeros/system/mkinitcpio/hooks/ephemeros /etc/initcpio/hooks/ephemeros
+chrun install -Dm755 /opt/arch-ephemeros/system/mkinitcpio/ephemeros-initrd-reset /usr/bin/ephemeros-initrd-reset
+chrun install -Dm644 /opt/arch-ephemeros/system/systemd/ephemeros-initrd-reset.service /usr/lib/systemd/system/ephemeros-initrd-reset.service
 chrun sed -i '/HOOKS=/ { /ephemeros/! s/ filesystems/ ephemeros filesystems/ }' /etc/mkinitcpio.conf
 chrun mkinitcpio -P
 

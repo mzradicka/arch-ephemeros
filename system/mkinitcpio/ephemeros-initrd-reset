@@ -1,0 +1,71 @@
+#!/bin/sh
+# Systemd-initramfs wrapper for the ephemeros early-boot Btrfs reset hook.
+set -eu
+
+if [ ! -f /hooks/ephemeros ]; then
+    echo "ephemeros-initrd-reset: /hooks/ephemeros not found" >&2
+    exit 1
+fi
+
+root=""
+rootdelay="10"
+for arg in $(cat /proc/cmdline); do
+    case "$arg" in
+        root=*) root="${arg#root=}" ;;
+        rootdelay=*) rootdelay="${arg#rootdelay=}" ;;
+    esac
+done
+
+resolve_device() {
+    dev="$1"
+    delay="${2:-10}"
+    waited=0
+    while [ "$waited" -le "$delay" ]; do
+        case "$dev" in
+            UUID=*)
+                uuid="${dev#UUID=}"
+                if [ -b "/dev/disk/by-uuid/$uuid" ]; then
+                    printf '%s\n' "/dev/disk/by-uuid/$uuid"
+                    return 0
+                fi
+                found="$(blkid -U "$uuid" 2>/dev/null || true)"
+                if [ -n "$found" ] && [ -b "$found" ]; then
+                    printf '%s\n' "$found"
+                    return 0
+                fi
+                ;;
+            PARTUUID=*)
+                puuid="${dev#PARTUUID=}"
+                if [ -b "/dev/disk/by-partuuid/$puuid" ]; then
+                    printf '%s\n' "/dev/disk/by-partuuid/$puuid"
+                    return 0
+                fi
+                ;;
+            LABEL=*)
+                lbl="${dev#LABEL=}"
+                if [ -b "/dev/disk/by-label/$lbl" ]; then
+                    printf '%s\n' "/dev/disk/by-label/$lbl"
+                    return 0
+                fi
+                ;;
+            *)
+                if [ -b "$dev" ]; then
+                    printf '%s\n' "$dev"
+                    return 0
+                fi
+                ;;
+        esac
+        sleep 1
+        waited=$((waited + 1))
+    done
+    printf '%s\n' "$dev"
+}
+
+default_mount_handler() {
+    # sysroot.mount performs the root mount under systemd initramfs.
+    return 0
+}
+
+# shellcheck disable=SC1091
+. /hooks/ephemeros
+ephemeros_mount_handler /sysroot

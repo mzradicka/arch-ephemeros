@@ -865,16 +865,15 @@ def _phase_installed_disk(**ctx: object) -> None:
     with open_guest() as term:
         term.wait_ready(timeout=boot_timeout)
         gone = term.run_cmd(
-            "test -e /tmp/ephemeral_test -o -e " + home + "/ephemeral_home && echo PRESENT || echo GONE"
+            f"test ! -e /tmp/ephemeral_test && test ! -e {home}/ephemeral_home"
         )
-        if "GONE" not in gone.stdout:
+        if not gone.ok:
             raise HarnessError("ephemeral files survived a golden reset (expected GONE)")
         survived = term.run_cmd(
             "test -f /persist/projects/keep.txt "
-            "-a -f /etc/NetworkManager/system-connections/vm-wifi.nmconnection "
-            "&& echo SURVIVED || echo LOST"
+            "&& test -f /etc/NetworkManager/system-connections/vm-wifi.nmconnection"
         )
-        if "SURVIVED" not in survived.stdout:
+        if not survived.ok:
             raise HarnessError("persistent files were lost during the golden reset")
         print("vm-e2e[golden-reset]: ephemeral gone, persistent survived", flush=True)
 
@@ -886,7 +885,7 @@ def _phase_installed_disk(**ctx: object) -> None:
     with open_guest() as term:
         term.wait_ready(timeout=boot_timeout)
         baseline = term.run_cmd("cat /persist/.state/active_baseline")
-        if "preset:dev-work" not in baseline.stdout:
+        if not baseline.ok or "preset:dev-work" not in baseline.stdout:
             raise HarnessError(
                 f"active_baseline is not 'preset:dev-work' after reset (got {baseline.stdout!r})"
             )
