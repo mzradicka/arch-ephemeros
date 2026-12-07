@@ -1,0 +1,104 @@
+/* ~/.config/swaync/style.css -- casual
+   Frosted dark glass, Material 3 accents. */
+* {
+    font-family: "JetBrainsMono Nerd Font", monospace;
+    font-size: 13px;
+}
+
+.control-center {
+    background: rgba(17, 19, 26, 0.92);
+    color: #cdd6f4;
+    border: 1px solid rgba(69, 71, 90, 0.55);
+    border-radius: 18px;
+    padding: 12px;
+}
+
+.control-center .notification-row .notification-background {
+    background: rgba(25, 28, 36, 0.85);
+    border-radius: 14px;
+    margin: 6px 0;
+    padding: 0;
+}
+
+.notification {
+    border-radius: 14px;
+}
+
+.notification-content {
+    background: transparent;
+    padding: 10px;
+    color: #cdd6f4;
+}
+
+.summary {
+    color: #89b4fa;
+    font-weight: 600;
+}
+
+.body {
+    color: #cdd6f4;
+}
+
+.time {
+    color: #6c7086;
+}
+
+.close-button {
+    background: rgba(243, 139, 168, 0.2);
+    color: #f38ba8;
+    border-radius: 10px;
+    margin: 6px;
+    padding: 2px 6px;
+}
+
+.close-button:hover {
+    background: rgba(243, 139, 168, 0.35);
+}
+
+.widget-title {
+    color: #cba6f7;
+    font-weight: 600;
+    margin: 6px 0;
+}
+
+.widget-title button {
+    background: rgba(137, 180, 250, 0.18);
+    color: #89b4fa;
+    border-radius: 10px;
+    padding: 2px 10px;
+}
+
+.widget-dnd {
+    color: #cdd6f4;
+    margin: 6px 0;
+}
+
+.widget-dnd switch {
+    background: rgba(69, 71, 90, 0.6);
+    border-radius: 10px;
+}
+
+.widget-dnd switch:checked {
+    background: rgba(137, 180, 250, 0.55);
+}
+
+.widget-volume,
+.widget-backlight {
+    background: rgba(25, 28, 36, 0.7);
+    border-radius: 14px;
+    padding: 8px;
+    margin: 6px 0;
+    color: #cdd6f4;
+}
+
+.widget-volume trough,
+.widget-backlight trough {
+    background: rgba(69, 71, 90, 0.5);
+    border-radius: 8px;
+}
+
+.widget-volume highlight,
+.widget-backlight highlight {
+    background: #89b4fa;
+    border-radius: 8px;
+}

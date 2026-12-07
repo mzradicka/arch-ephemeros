@@ -1,11 +1,13 @@
-# Machine-wide defaults for a plain Arch + Hyprland ephemeros host.
+# Machine-wide defaults shared by every ephemeros preset.
 version: 1
 
 username: arch
 hostname: ephemeros
-bootloader: systemd-boot
+bootloader: grub
+grub_theme_mode: preset-sync
+sddm_theme: astronaut
 auto_reset: false
-default_preset: plain-hyprland
+default_preset: casual
 
 packages:
   pacman:
@@ -23,35 +25,42 @@ packages:
     - python
     - python-yaml
     - pyside6
-    - hyprland
-    - kitty
-    - xdg-desktop-portal-hyprland
-    - xdg-desktop-portal-gtk
+    - grub
+    - efibootmgr
+    - sddm
+    - qt6-svg
+    - qt6-virtualkeyboard
+    - qt6-declarative
+    - qt6-5compat
+    - qt6-multimedia
+    - qt6-multimedia-ffmpeg
     - pipewire
     - pipewire-pulse
     - wireplumber
-  aur: []
+    - base-devel
+  aur:
+    - paru
   flatpak: []
 
 # Never removed by ephemeral package cleanup, even if absent from a preset.
 protected_packages:
   - base
   - linux
-  - systemd
+  - linux-firmware
   - btrfs-progs
   - mkinitcpio
+  - systemd
   - networkmanager
-  - hyprland
-  - python
-  - python-yaml
-  - pyside6
   - sudo
   - polkit
   - glibc
   - filesystem
   - pacman
-  - git
   - bash
+  - grub
+  - sddm
+  - pyside6
+  - paru
 
 # Paths bind-mounted from the persistence subvolume across resets.
 permanent_paths:

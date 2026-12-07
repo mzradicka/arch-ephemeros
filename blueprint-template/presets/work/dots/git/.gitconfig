@@ -1,0 +1,33 @@
+# Generic, identity-free git configuration.
+# Author identity is supplied at runtime, never in a published blueprint.
+
+[init]
+    defaultBranch = main
+
+[pull]
+    rebase = false
+
+[fetch]
+    prune = true
+
+[push]
+    autoSetupRemote = true
+    default = simple
+
+[core]
+    editor = nvim
+    autocrlf = input
+    whitespace = fix
+
+[color]
+    ui = auto
+
+[diff]
+    algorithm = histogram
+    colorMoved = default
+
+[merge]
+    conflictstyle = zdiff3
+
+[rebase]
+    autoStash = true

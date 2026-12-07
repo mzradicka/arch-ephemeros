@@ -1,0 +1,10 @@
+# ~/.config/konsolerc -- work
+[Desktop Entry]
+DefaultProfile=Ephemeros.profile
+
+[MainWindow]
+MenuBar=Disabled
+ToolBarsMovable=Disabled
+
+[TabBar]
+TabBarVisibility=AlwaysShowTabBar

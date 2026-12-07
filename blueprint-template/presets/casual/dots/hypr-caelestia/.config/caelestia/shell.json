@@ -1,0 +1,43 @@
+{
+  "appearance": {
+    "mode": "dark",
+    "surface": "#11131a",
+    "surfaceContainer": "#191c24",
+    "primary": "#89b4fa",
+    "secondary": "#cba6f7",
+    "onSurface": "#cdd6f4",
+    "outline": "#45475a",
+    "rounding": 16,
+    "blur": true,
+    "frosted": true
+  },
+  "bar": {
+    "enabled": true,
+    "position": "top",
+    "height": 38,
+    "transparent": true,
+    "workspaces": true,
+    "tray": true
+  },
+  "launcher": {
+    "enabled": true,
+    "width": 620,
+    "height": 420,
+    "showIcons": true,
+    "terminal": "kitty"
+  },
+  "dashboard": {
+    "enabled": true,
+    "weather": true,
+    "calendar": true
+  },
+  "notifications": {
+    "enabled": true,
+    "position": "top-right",
+    "timeout": 5000
+  },
+  "lock": {
+    "enabled": true,
+    "blur": true
+  }
+}

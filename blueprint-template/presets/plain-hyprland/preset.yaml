@@ -21,3 +21,7 @@ dot_packages:
   - kitty
 
 services: []
+
+default_session: hyprland
+sessions:
+  - hyprland

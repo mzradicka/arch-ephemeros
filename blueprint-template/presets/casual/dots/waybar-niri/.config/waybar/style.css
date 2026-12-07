@@ -1,0 +1,83 @@
+/* ~/.config/waybar/style.css -- casual / niri
+   Frosted dark glass, Material 3 accents. */
+* {
+    border: none;
+    border-radius: 0;
+    font-family: "JetBrainsMono Nerd Font", monospace;
+    font-size: 13px;
+    min-height: 0;
+}
+
+window#waybar {
+    background: rgba(17, 19, 26, 0.82);
+    color: #cdd6f4;
+    border: 1px solid rgba(69, 71, 90, 0.55);
+    border-radius: 16px;
+}
+
+#workspaces {
+    margin: 4px 6px;
+    padding: 2px;
+    border-radius: 12px;
+    background: rgba(25, 28, 36, 0.7);
+}
+
+#workspaces button {
+    padding: 0 10px;
+    margin: 0 2px;
+    border-radius: 9px;
+    background: transparent;
+    color: #a6adc8;
+    transition: 180ms ease;
+}
+
+#workspaces button:hover {
+    background: rgba(137, 180, 250, 0.16);
+    color: #cdd6f4;
+}
+
+#workspaces button.active {
+    background: rgba(137, 180, 250, 0.26);
+    color: #89b4fa;
+}
+
+#window {
+    color: #cba6f7;
+    padding: 0 12px;
+    margin: 4px 0;
+    border-radius: 10px;
+    background: rgba(25, 28, 36, 0.45);
+}
+
+#clock,
+#pulseaudio,
+#network,
+#battery,
+#tray {
+    padding: 0 12px;
+    margin: 4px 0;
+    color: #cdd6f4;
+    border-radius: 10px;
+    background: rgba(25, 28, 36, 0.45);
+}
+
+#clock {
+    color: #89b4fa;
+    font-weight: 600;
+}
+
+#network.disconnected {
+    color: #f38ba8;
+}
+
+#pulseaudio.muted {
+    color: #6c7086;
+}
+
+#battery.warning {
+    color: #f9e2af;
+}
+
+#battery.critical {
+    color: #f38ba8;
+}

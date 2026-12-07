@@ -1,0 +1,76 @@
+# Casual desktop: two Wayland sessions, three ready-made shell flavours.
+name: casual
+description: Hyprland and Niri with frosted-glass shells (lucid, caelestia, niri).
+
+packages:
+  pacman:
+    - hyprland
+    - niri
+    - waybar
+    - fuzzel
+    - swaync
+    - kitty
+    - swww
+    - xdg-desktop-portal-hyprland
+    - xdg-desktop-portal-gnome
+    - ttf-jetbrains-mono-nerd
+    - noto-fonts
+  aur:
+    - quickshell-git
+    - caelestia-cli
+  flatpak: []
+
+dot_packages:
+  - hypr
+  - hypr-caelestia
+  - niri
+  - waybar
+  - waybar-niri
+  - fuzzel
+  - swaync
+  - kitty
+
+services: []
+
+default_session: hyprland
+sessions:
+  - hyprland
+  - niri
+
+shell_variants:
+  lucid:
+    session: hyprland
+    description: Lucid Hyprland shell with Waybar, fuzzel and swaync.
+    dot_packages:
+      - hypr
+      - waybar
+      - fuzzel
+      - swaync
+      - kitty
+    upstream_installer: lucid
+  caelestia:
+    session: hyprland
+    description: Caelestia Quickshell desktop layered over Hyprland.
+    dot_packages:
+      - hypr-caelestia
+      - kitty
+    upstream_installer: caelestia
+  niri:
+    session: niri
+    description: Scrolling-tiling Niri session with Waybar and friends.
+    dot_packages:
+      - niri
+      - waybar-niri
+      - fuzzel
+      - swaync
+      - kitty
+
+upstream_installers:
+  - name: lucid
+    url: https://github.com/Sn3akyy1/lucid.git
+    shell_variant: lucid
+    description: Lucid Hyprland shell installer.
+  - name: caelestia
+    url: https://github.com/caelestia-dots/shell.git
+    shell_variant: caelestia
+    description: Caelestia Quickshell installer.

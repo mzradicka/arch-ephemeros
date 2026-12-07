@@ -1,0 +1,31 @@
+# ~/.config/Kvantum/Catppuccin-Mocha-Blue/Catppuccin-Mocha-Blue.kvconfig -- work
+[%General]
+author=ephemeros
+comment=Catppuccin Mocha Dark, blue accent
+theme=Catppuccin-Mocha-Blue
+opacity=0.98
+blur=true
+popupOpacity=0.98
+popupRounding=true
+popupRoundingRadius=12
+roundness=10
+
+[GeneralColors]
+window.color=#1e1e2e
+base.color=#181825
+altBase.color=#1e1e2e
+text.color=#cdd6f4
+windowText.color=#cdd6f4
+buttonText.color=#cdd6f4
+highlight.color=#89b4fa
+highlightedText.color=#11131a
+link.color=#89b4fa
+visitedLink.color=#cba6f7
+tooltipBase.color=#181825
+tooltipText.color=#cdd6f4
+inactive.text.color=#a6adc8
+inactive.button.color=#313244
+
+[Hacks]
+transparent_dolphin_view=false
+blur_behind_window_title=true

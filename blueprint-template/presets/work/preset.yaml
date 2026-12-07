@@ -1,0 +1,52 @@
+# Workstation desktop: KDE Plasma or GNOME in Catppuccin Mocha Dark.
+name: work
+description: Plasma or GNOME workstation themed with Catppuccin Mocha Dark.
+
+packages:
+  pacman:
+    - plasma-meta
+    - dolphin
+    - konsole
+    - kvantum
+    - gnome
+    - gnome-tweaks
+    - nautilus
+    - kitty
+    - git
+    - ttf-jetbrains-mono-nerd
+  aur: []
+  flatpak: []
+
+dot_packages:
+  - plasma
+  - kvantum
+  - konsole
+  - gnome
+  - gtk
+  - kitty
+  - git
+
+services: []
+
+default_session: plasma
+sessions:
+  - plasma
+  - gnome
+
+shell_variants:
+  plasma:
+    session: plasma
+    description: KDE Plasma with Kvantum and Konsole.
+    dot_packages:
+      - plasma
+      - kvantum
+      - konsole
+      - git
+  gnome:
+    session: gnome
+    description: GNOME Shell with GTK 3/4 Catppuccin theming.
+    dot_packages:
+      - gnome
+      - gtk
+      - kitty
+      - git

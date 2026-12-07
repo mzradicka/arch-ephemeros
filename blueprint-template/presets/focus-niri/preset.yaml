@@ -1,0 +1,33 @@
+# Focus desktop: a single clean scrolling-tiling Niri session.
+name: focus-niri
+description: Minimal Niri scrolling-tiling desktop tuned for deep focus.
+
+packages:
+  pacman:
+    - niri
+    - waybar
+    - fuzzel
+    - mako
+    - kitty
+    - tmux
+    - neovim
+    - git
+    - ttf-jetbrains-mono-nerd
+  aur: []
+  flatpak: []
+
+dot_packages:
+  - niri
+  - waybar
+  - fuzzel
+  - mako
+  - kitty
+  - tmux
+  - nvim
+  - git
+
+services: []
+
+default_session: niri
+sessions:
+  - niri
