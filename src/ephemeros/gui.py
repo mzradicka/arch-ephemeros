@@ -4,9 +4,14 @@ The GUI is deliberately thin: every operation is delegated to
 :mod:`ephemeros.cli` through :class:`CliBridge`, which shells out to
 ``ephemeros-ctl --json <subcommand>`` and parses the strict envelope
 contract (``{"ok": ..., "data"|"error"}``). Subcommands that mutate
-system state (:data:`PRIVILEGED_SUBCOMMANDS`, plus ``pkg clean``) are
-transparently prefixed with ``pkexec`` for unprivileged users; the
+system state (:data:`PRIVILEGED_SUBCOMMANDS`, plus the two-token
+:data:`_PRIVILEGED_PAIRS` such as ``sddm switch`` or ``session switch``)
+are transparently prefixed with ``pkexec`` for unprivileged users; the
 matching polkit rule lives in ``system/polkit``.
+
+:class:`TutorialDialog` adds the first-boot welcome tour with a
+persistent opt-out stored under ``@persist`` (``ephemeros-ctl tutorial
+enable|disable``).
 
 CLI calls run on a :class:`QThreadPool` so the window never freezes;
 :meth:`MainWindow.__init__` also accepts ``synchronous=True`` (used by
@@ -28,6 +33,7 @@ from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
+    QDialog,
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
@@ -39,6 +45,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QStackedWidget,
     QStyle,
     QStatusBar,
     QSystemTrayIcon,
@@ -50,14 +57,22 @@ from PySide6.QtWidgets import (
 )
 
 from .cli import CLI_PROG, PACKAGE_KIND_CHOICES
-from .config import DEFAULT_BLUEPRINT_DIR, load_base_config
+from .config import (
+    DEFAULT_BLUEPRINT_DIR,
+    DEFAULT_PERSIST_MOUNT,
+    GRUB_THEME_MODES,
+    load_base_config,
+    load_preset_config,
+)
 from .runner import EphemerosError
+from .sessions import list_sessions
 
 __all__ = [
     "APP_NAME",
     "PRIVILEGED_SUBCOMMANDS",
     "CliBridge",
     "MainWindow",
+    "TutorialDialog",
     "main",
 ]
 
@@ -77,7 +92,23 @@ PRIVILEGED_SUBCOMMANDS = frozenset(
     }
 )
 
-_PKG_CLEAN = ("pkg", "clean")
+#: Two-token ``ephemeros-ctl`` invocations that also mutate system state.
+_PRIVILEGED_PAIRS = frozenset(
+    {
+        ("pkg", "clean"),
+        ("sddm", "install"),
+        ("sddm", "switch"),
+        ("session", "switch"),
+        ("tutorial", "enable"),
+        ("tutorial", "disable"),
+    }
+)
+
+#: SDDM greeter themes offered when the blueprint status carries none.
+_SDDM_THEME_FALLBACK = ("astronaut", "qylock", "silent")
+
+#: Desktop sessions offered when neither the system nor the blueprint declares any.
+_FALLBACK_SESSIONS = ("hyprland", "niri", "plasma", "gnome")
 
 
 # --------------------------------------------------------------------------
@@ -113,7 +144,7 @@ class CliBridge:
         args = [str(part) for part in subargs]
         if not args:
             return False
-        return args[0] in PRIVILEGED_SUBCOMMANDS or tuple(args[:2]) == _PKG_CLEAN
+        return args[0] in PRIVILEGED_SUBCOMMANDS or tuple(args[:2]) in _PRIVILEGED_PAIRS
 
     def build_argv(
         self, subargs: Sequence[str], *, requires_root: bool | None = None
@@ -223,6 +254,229 @@ class _CliTask(QRunnable):
 
 
 # --------------------------------------------------------------------------
+# welcome / tutorial dialog
+# --------------------------------------------------------------------------
+
+
+_TUTORIAL_PAGES: tuple[tuple[str, str], ...] = (
+    (
+        "1 &mdash; Ephemeral Btrfs root &amp; @persist",
+        "Your Arch system boots from throwaway snapshots. <b>@live-root</b> and "
+        "<b>@live-home</b> are re-swapped from the pristine <b>@golden-root</b> / "
+        "@golden-home pair on every reboot, so stray packages, /etc edits and "
+        "untracked files vanish &mdash; the machine heals itself.<br><br>"
+        "Everything that must survive lives under <b>@persist</b>: the blueprint "
+        "repo (<i>/persist/blueprint</i>), your dotfiles, GitHub projects, scratch "
+        "clones and the reset handshake state. Use <i>Add Permanent Package</i> and "
+        "<i>Add Permanent Path</i> in the Control Center (or "
+        "<tt>ephemeros-ctl pkg promote</tt> / <tt>persist add</tt>) to promote "
+        "temporary things into declared, persistent state.<br><br>"
+        "<i>Full Reset / Reboot</i> jumps straight back to the golden baseline; "
+        "<i>Auto-Reset on Reboot</i> makes every logout land on a fresh machine.",
+    ),
+    (
+        "2 &mdash; Sessions &amp; presets",
+        "Desktop <b>presets</b> bundle packages, dotfiles and services. The "
+        "blueprint ships <b>casual</b> (Hyprland with the Lucid or Caelestia "
+        "shell, plus Niri), <b>work</b> (themed KDE Plasma &amp; GNOME with the "
+        "Catppuccin Mocha Dark palette) and <b>focus-niri</b>.<br><br>"
+        "A preset can declare several <b>shell variants</b> &mdash; each variant "
+        "picks a different set of dot packages (e.g. the quickshell <i>lucid</i> "
+        "vs the <i>caelestia</i> bars). Switching <i>Live</i> hot-swaps the "
+        "current session with <tt>dots apply</tt> &mdash; no reboot needed; "
+        "switching the <b>session</b> itself (login manager / next boot) re-stows "
+        "the matching dots via <tt>session switch</tt>.<br><br>"
+        "Try the <i>Preset switcher</i> on the Base &amp; Presets tab: pick a "
+        "preset and an optional variant, then press <i>Hot-Swap Live</i>.",
+    ),
+    (
+        "3 &mdash; GRUB &amp; anime SDDM themes",
+        "The boot menu and the login greeter are themed too.<br><br>"
+        "<b>GRUB</b> has two modes: <i>preset-sync</i> re-renders the boot theme "
+        "from the active preset's palette, so the menu always matches the "
+        "desktop; <i>unified</i> freezes one explicit palette for every boot "
+        "entry. Both are applied with <tt>bootloader theme --mode ...</tt> and "
+        "run grub-mkconfig for you.<br><br>"
+        "<b>SDDM</b> ships three anime greeter themes &mdash; <i>astronaut</i>, "
+        "<i>qylock</i> and <i>silent</i>. The Control Center clones a missing "
+        "theme first (<tt>sddm install</tt>), then activates it "
+        "(<tt>sddm switch</tt>) and records the choice in @persist so it survives "
+        "every reset.",
+    ),
+    (
+        "4 &mdash; Control Center &amp; CLI workflow",
+        "This GUI is a thin, safe front-end: every button shells out to "
+        "<tt>ephemeros-ctl --json ...</tt> through the same bridge, and "
+        "state-changing verbs run via <tt>pkexec</tt> under a polkit rule. "
+        "Anything you can click you can also script:<br><br>"
+        "<tt>ephemeros-ctl status</tt> &middot; <tt>diff</tt> &middot; "
+        "<tt>pkg promote &lt;name&gt; --kind pacman --target base</tt> &middot; "
+        "<tt>persist add /data/vms</tt> &middot; <tt>dots apply --preset casual "
+        "--variant lucid</tt> &middot; <tt>session switch hyprland</tt> &middot; "
+        "<tt>sddm switch qylock</tt> &middot; <tt>bootloader theme --mode "
+        "unified</tt> &middot; <tt>schedule-reset --auto on</tt> &middot; "
+        "<tt>reset golden --now</tt><br><br>"
+        "You can reopen this tour any time with the <i>Tutorial</i> button or "
+        "<tt>ephemeros-ui --tutorial</tt>; <i>Don't show at startup</i> only "
+        "silences the automatic pop-up (<tt>tutorial enable</tt> brings it "
+        "back).",
+    ),
+)
+
+
+def _make_button(
+    parent: QWidget, text: str, name: str, slot: Callable[[], None]
+) -> QPushButton:
+    button = QPushButton(text, parent)
+    button.setObjectName(name)
+    button.clicked.connect(slot)
+    setattr(parent, name, button)
+    return button
+
+
+class TutorialDialog(QDialog):
+    """Four-page welcome tour with a persistent ``@persist`` opt-out.
+
+    Finishing with *Don't show at startup* checked dispatches
+    ``tutorial disable``; un-checking it again (when the tour was previously
+    disabled) dispatches ``tutorial enable``. Both verbs are privileged, so
+    the bridge prepends ``pkexec`` for unprivileged users.
+    """
+
+    def __init__(
+        self,
+        bridge: CliBridge | None = None,
+        *,
+        initial_disabled: bool = False,
+        synchronous: bool = False,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.bridge = bridge if bridge is not None else CliBridge()
+        self._initial_disabled = bool(initial_disabled)
+        self._synchronous = bool(synchronous)
+        self._pool = QThreadPool(self)
+        self._pending_tasks: set[_TaskSignals] = set()
+        self.setObjectName("tutorial_dialog")
+        self.setWindowTitle(f"{APP_NAME} — Welcome Tutorial")
+        self.resize(760, 540)
+
+        layout = QVBoxLayout(self)
+
+        self.tutorial_pages = QStackedWidget(self)
+        self.tutorial_pages.setObjectName("tutorial_pages")
+        for title, body in _TUTORIAL_PAGES:
+            page = QWidget()
+            page_layout = QVBoxLayout(page)
+            heading = QLabel(f"<h2>{title}</h2>", page)
+            heading.setObjectName("tutorial_page_title")
+            body_label = QLabel(body, page)
+            body_label.setObjectName("tutorial_page_body")
+            body_label.setWordWrap(True)
+            body_label.setTextInteractionFlags(
+                Qt.TextInteractionFlag.TextSelectableByMouse
+            )
+            page_layout.addWidget(heading)
+            page_layout.addWidget(body_label)
+            page_layout.addStretch(1)
+            self.tutorial_pages.addWidget(page)
+        layout.addWidget(self.tutorial_pages, 1)
+
+        self.tutorial_status_label = QLabel("", self)
+        self.tutorial_status_label.setObjectName("tutorial_status_label")
+        self.tutorial_status_label.setWordWrap(True)
+        layout.addWidget(self.tutorial_status_label)
+
+        self.dont_show_again_check = QCheckBox(
+            "Don't show this tutorial at startup", self
+        )
+        self.dont_show_again_check.setObjectName("dont_show_again_check")
+        self.dont_show_again_check.setToolTip(
+            "Persists to @persist via `ephemeros-ctl tutorial disable`; "
+            "`tutorial enable` or `ephemeros-ui --tutorial` brings it back."
+        )
+        self.dont_show_again_check.setChecked(self._initial_disabled)
+        layout.addWidget(self.dont_show_again_check)
+
+        row = QHBoxLayout()
+        row.addWidget(
+            _make_button(self, "Back", "tutorial_back_button", self._go_back)
+        )
+        row.addWidget(
+            _make_button(self, "Next", "tutorial_next_button", self._go_next)
+        )
+        row.addStretch(1)
+        row.addWidget(
+            _make_button(self, "Finish", "tutorial_finish_button", self._on_finish)
+        )
+        layout.addLayout(row)
+        self._update_nav()
+
+    # -- navigation -----------------------------------------------------------
+
+    def _update_nav(self) -> None:
+        index = self.tutorial_pages.currentIndex()
+        last = self.tutorial_pages.count() - 1
+        self.tutorial_back_button.setEnabled(index > 0)
+        self.tutorial_next_button.setEnabled(index < last)
+
+    def _go_back(self) -> None:
+        self.tutorial_pages.setCurrentIndex(max(0, self.tutorial_pages.currentIndex() - 1))
+        self._update_nav()
+
+    def _go_next(self) -> None:
+        index = self.tutorial_pages.currentIndex()
+        if index + 1 < self.tutorial_pages.count():
+            self.tutorial_pages.setCurrentIndex(index + 1)
+        self._update_nav()
+
+    # -- finish ---------------------------------------------------------------
+
+    def _on_finish(self) -> None:
+        if self.dont_show_again_check.isChecked():
+            self._dispatch(["tutorial", "disable"])
+        elif self._initial_disabled:
+            self._dispatch(["tutorial", "enable"])
+        self.accept()
+
+    def _dispatch(self, subargs: Sequence[str]) -> None:
+        pretty = " ".join(str(part) for part in subargs)
+        if self._synchronous:
+            try:
+                self.bridge.invoke(subargs)
+            except EphemerosError as exc:
+                self._show_error(str(exc) or exc.__class__.__name__, exc.code, pretty)
+            return
+        signals = _TaskSignals()
+        signals.command_text = pretty
+        task = _CliTask(self.bridge, [str(part) for part in subargs], signals)
+        signals.succeeded.connect(self._on_task_done)
+        signals.failed.connect(self._on_task_failed)
+        self._pending_tasks.add(signals)
+        self._pool.start(task)
+
+    def _on_task_done(self, _data: Any) -> None:  # pragma: no cover - pool thread emit
+        self._pending_tasks.discard(self.sender())
+
+    def _on_task_failed(
+        self, message: str, code: str
+    ) -> None:  # pragma: no cover - pool thread emit
+        sender = self.sender()
+        self._pending_tasks.discard(sender)
+        pretty = getattr(sender, "command_text", "") if sender is not None else ""
+        self._show_error(message, code, pretty)
+
+    def _show_error(self, message: str, code: str, pretty: str) -> None:
+        suffix = f" ({CLI_PROG} {pretty})" if pretty else ""
+        self.tutorial_status_label.setText(f"error[{code}]: {message}{suffix}")
+
+    def closeEvent(self, event) -> None:  # noqa: N802 - Qt naming
+        self._pool.clear()
+        self._pool.waitForDone(3000)
+        super().closeEvent(event)
+
+
+# --------------------------------------------------------------------------
 # main window
 # --------------------------------------------------------------------------
 
@@ -244,6 +498,9 @@ class MainWindow(QMainWindow):
         self._tray: QSystemTrayIcon | None = None
         self._quitting = False
         self._pending_tasks: set[_TaskSignals] = set()
+        self._tutorial_disabled = False
+        self._tutorial_dialog: TutorialDialog | None = None
+        self._sddm_installed: dict[str, bool] = {}
         self.setObjectName("main_window")
         self.setWindowTitle(APP_NAME)
         self.resize(1000, 720)
@@ -254,11 +511,7 @@ class MainWindow(QMainWindow):
     # -- widget factories --------------------------------------------------
 
     def _button(self, text: str, name: str, slot: Callable[[], None]) -> QPushButton:
-        button = QPushButton(text, self)
-        button.setObjectName(name)
-        button.clicked.connect(slot)
-        setattr(self, name, button)
-        return button
+        return _make_button(self, text, name, slot)
 
     def _edit(self, name: str, placeholder: str) -> QLineEdit:
         edit = QLineEdit(self)
@@ -279,6 +532,9 @@ class MainWindow(QMainWindow):
         header.addStretch(1)
         header.addWidget(
             self._button("Refresh All", "refresh_all_button", self.refresh_all)
+        )
+        header.addWidget(
+            self._button("Tutorial", "open_tutorial_button", self.show_tutorial)
         )
         root.addLayout(header)
 
@@ -408,13 +664,84 @@ class MainWindow(QMainWindow):
         row.addWidget(QLabel("Preset:", preset_box))
         self.preset_combo = QComboBox(preset_box)
         self.preset_combo.setObjectName("preset_combo")
+        self.preset_combo.currentIndexChanged.connect(self._on_preset_changed)
         row.addWidget(self.preset_combo, 1)
+        row.addWidget(QLabel("Variant:", preset_box))
+        self.variant_combo = QComboBox(preset_box)
+        self.variant_combo.setObjectName("variant_combo")
+        self.variant_combo.setToolTip(
+            "Shell variant declared in preset.yaml; leave on (preset default) "
+            "to use the preset's own dot_packages"
+        )
+        self._populate_variants("")
+        row.addWidget(self.variant_combo)
         row.addWidget(
             self._button(
                 "Hot-Swap Live (No Reboot)", "hot_swap_button", self._on_hot_swap
             )
         )
         layout.addWidget(preset_box)
+
+        desktop_box = QGroupBox("Desktop Session, SDDM & GRUB", tab)
+        box_layout = QVBoxLayout(desktop_box)
+
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Session:", desktop_box))
+        self.session_combo = QComboBox(desktop_box)
+        self.session_combo.setObjectName("session_combo")
+        self.session_combo.setToolTip(
+            "Login session (session switch writes the SDDM/persist state and re-stows dots)"
+        )
+        self._set_combo_data(self.session_combo, self._session_choices())
+        row.addWidget(self.session_combo, 1)
+        row.addWidget(
+            self._button(
+                "Switch Session", "switch_session_button", self._on_switch_session
+            )
+        )
+        box_layout.addLayout(row)
+
+        row = QHBoxLayout()
+        row.addWidget(QLabel("SDDM theme:", desktop_box))
+        self.sddm_theme_combo = QComboBox(desktop_box)
+        self.sddm_theme_combo.setObjectName("sddm_theme_combo")
+        self.sddm_theme_combo.setToolTip(
+            "Anime greeter themes; a missing theme is installed before activation"
+        )
+        self._set_combo_data(
+            self.sddm_theme_combo,
+            [(name, name) for name in _SDDM_THEME_FALLBACK],
+            current="astronaut",
+        )
+        row.addWidget(self.sddm_theme_combo, 1)
+        row.addWidget(
+            self._button(
+                "Apply SDDM Theme", "apply_sddm_button", self._on_apply_sddm
+            )
+        )
+        box_layout.addLayout(row)
+
+        row = QHBoxLayout()
+        row.addWidget(QLabel("GRUB mode:", desktop_box))
+        self.grub_mode_combo = QComboBox(desktop_box)
+        self.grub_mode_combo.setObjectName("grub_mode_combo")
+        self.grub_mode_combo.setToolTip(
+            "preset-sync: boot theme follows the active preset's palette; "
+            "unified: one frozen palette for every entry"
+        )
+        self._set_combo_data(
+            self.grub_mode_combo,
+            [(mode, mode) for mode in GRUB_THEME_MODES],
+            current=GRUB_THEME_MODES[0],
+        )
+        row.addWidget(self.grub_mode_combo, 1)
+        row.addWidget(
+            self._button(
+                "Apply GRUB Mode", "apply_grub_theme_button", self._on_apply_grub_mode
+            )
+        )
+        box_layout.addLayout(row)
+        layout.addWidget(desktop_box)
 
         row = QHBoxLayout()
         row.addWidget(
@@ -515,17 +842,35 @@ class MainWindow(QMainWindow):
         tray.setObjectName("tray_icon")
         tray.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_ComputerIcon))
         tray.setToolTip(APP_NAME)
+        menu = self._tray_menu()
+        tray.setContextMenu(menu)
+        tray.activated.connect(self._on_tray_activated)
+        tray.show()
+        self._tray = tray
+
+    def _tray_menu(self) -> QMenu:
         menu = QMenu(self)
+        menu.setObjectName("tray_menu")
         menu.addAction("Show / Hide", self._toggle_from_tray)
+        menu.addAction("Show Tutorial", self.show_tutorial)
         menu.addSeparator()
         menu.addAction("Live Reset Dots", self._on_live_reset_dots)
         menu.addAction("Full Reset / Reboot", self._on_full_reset)
         menu.addSeparator()
         menu.addAction("Quit", self.quit)
-        tray.setContextMenu(menu)
-        tray.activated.connect(self._on_tray_activated)
-        tray.show()
-        self._tray = tray
+        return menu
+
+    def show_tutorial(self) -> TutorialDialog:
+        """Open the welcome tour from the header button or the tray menu."""
+        dialog = TutorialDialog(
+            self.bridge,
+            initial_disabled=self._tutorial_disabled,
+            synchronous=self._synchronous,
+            parent=self,
+        )
+        self._tutorial_dialog = dialog
+        dialog.show()
+        return dialog
 
     @property
     def tray_icon(self) -> QSystemTrayIcon | None:
@@ -661,6 +1006,12 @@ class MainWindow(QMainWindow):
         dots = data.get("dots") or {}
         active = str(dots.get("active_preset") or "")
         self._set_combo(self.preset_combo, presets, active)
+        available = [str(v) for v in dots.get("available_variants") or []]
+        self._populate_variants(
+            active,
+            variants=sorted(set(available) | set(self._preset_variants(active))),
+            keep=str(dots.get("active_variant") or ""),
+        )
 
         links = dots.get("managed_links")
         if links is None:
@@ -676,6 +1027,48 @@ class MainWindow(QMainWindow):
         if account.get("linked"):
             self.gh_username_edit.setText(str(account.get("github_username") or ""))
             self.blueprint_repo_edit.setText(str(account.get("blueprint_repo") or ""))
+
+        # T19 payload keys (tutorial/session/themes/sddm) may be absent in
+        # older status envelopes or test fixtures: degrade gracefully.
+        self._tutorial_disabled = bool((data.get("tutorial") or {}).get("disabled"))
+
+        active_session = str((data.get("session") or {}).get("active") or "")
+        if active_session:
+            index = self.session_combo.findData(active_session)
+            if index < 0:
+                self.session_combo.addItem(active_session, active_session)
+                index = self.session_combo.count() - 1
+            self.session_combo.setCurrentIndex(index)
+
+        themes = data.get("themes") or {}
+        grub_mode = str(themes.get("grub_mode") or "preset-sync")
+        index = self.grub_mode_combo.findData(grub_mode)
+        if index >= 0:
+            self.grub_mode_combo.setCurrentIndex(index)
+
+        sddm_theme = str(themes.get("sddm_theme") or "astronaut")
+        entries = (data.get("sddm") or {}).get("themes")
+        if isinstance(entries, list) and entries:
+            self._sddm_installed = {}
+            pairs: list[tuple[str, str]] = []
+            for entry in entries:
+                entry = entry if isinstance(entry, dict) else {}
+                name = str(entry.get("name") or "").strip()
+                if not name:
+                    continue
+                self._sddm_installed[name] = bool(entry.get("installed"))
+                pairs.append((name, name))
+            if pairs:
+                self._set_combo_data(self.sddm_theme_combo, pairs)
+        index = self.sddm_theme_combo.findData(sddm_theme)
+        if index >= 0:
+            self.sddm_theme_combo.setCurrentIndex(index)
+        else:
+            self.sddm_theme_combo.addItem(sddm_theme, sddm_theme)
+            self.sddm_theme_combo.setCurrentIndex(
+                self.sddm_theme_combo.count() - 1
+            )
+            self._sddm_installed.setdefault(sddm_theme, True)
 
     def _populate_diff(self, data: dict[str, Any]) -> None:
         packages = data.get("packages") or {}
@@ -736,6 +1129,59 @@ class MainWindow(QMainWindow):
         if current and current in items:
             combo.setCurrentText(current)
         combo.blockSignals(False)
+
+    @staticmethod
+    def _set_combo_data(
+        combo: QComboBox, pairs: Sequence[tuple[str, str]], current: str = ""
+    ) -> None:
+        combo.blockSignals(True)
+        combo.clear()
+        for text, data in pairs:
+            combo.addItem(text, data)
+        if current:
+            index = combo.findData(current)
+            if index >= 0:
+                combo.setCurrentIndex(index)
+        combo.blockSignals(False)
+
+    # -- local blueprint lookups (never shell out to the CLI) ------------------
+
+    def _preset_variants(self, preset: str) -> list[str]:
+        preset = preset.strip()
+        if not preset:
+            return []
+        directory = (self.bridge.config_dir or DEFAULT_BLUEPRINT_DIR) / "presets" / preset
+        try:
+            cfg = load_preset_config(directory)
+        except (EphemerosError, OSError, ValueError):
+            return []
+        return sorted(str(key) for key in cfg.shell_variants)
+
+    def _session_choices(self) -> list[tuple[str, str]]:
+        config_dir = Path(self.bridge.config_dir or DEFAULT_BLUEPRINT_DIR)
+        persist_dir = Path(self.bridge.persist_dir or DEFAULT_PERSIST_MOUNT)
+        try:
+            sessions = list_sessions(config_dir, persist_dir)
+        except (EphemerosError, OSError, ValueError):
+            sessions = []
+        choices = [
+            (f"{info.id} ({info.session_type})", info.id) for info in sessions
+        ]
+        return choices or [(name, name) for name in _FALLBACK_SESSIONS]
+
+    def _populate_variants(
+        self,
+        preset: str,
+        *,
+        variants: Sequence[str] | None = None,
+        keep: str = "",
+    ) -> None:
+        if variants is None:
+            variants = self._preset_variants(preset)
+        names = [str(v) for v in variants if str(v).strip()]
+        pairs = [("(preset default)", "")] + [(name, name) for name in names]
+        current = keep if keep in names else ""
+        self._set_combo_data(self.variant_combo, pairs, current=current)
 
     # -- tab_diff actions ------------------------------------------------------
 
@@ -815,12 +1261,78 @@ class MainWindow(QMainWindow):
         binding = data.get("binding") or {}
         return f"persisting {binding.get('target_path', '')}".rstrip()
 
+    def _on_preset_changed(self, index: int) -> None:
+        if index >= 0:
+            self._populate_variants(self.preset_combo.currentText().strip())
+
     def _on_hot_swap(self) -> None:
         preset = self.preset_combo.currentText().strip()
         if not preset:
             self._report_error("no preset selected", "MISSING_ARGUMENT")
             return
-        self._dispatch(["dots", "apply", "--preset", preset], on_success=self._after_dots_change)
+        subargs = ["dots", "apply", "--preset", preset]
+        variant = str(self.variant_combo.currentData() or "").strip()
+        if variant:
+            subargs.extend(["--variant", variant])
+        self._dispatch(subargs, on_success=self._after_dots_change)
+
+    def _on_switch_session(self) -> None:
+        session = str(
+            self.session_combo.currentData() or self.session_combo.currentText()
+        ).strip()
+        if not session:
+            self._report_error("no session selected", "MISSING_ARGUMENT")
+            return
+        subargs = ["session", "switch", session]
+        preset = self.preset_combo.currentText().strip()
+        if preset:
+            subargs.extend(["--preset", preset])
+        self._dispatch(subargs, on_success=self._after_session_switch)
+
+    def _after_session_switch(self, data: dict[str, Any]) -> str:
+        self.refresh_all()
+        session = data.get("session")
+        return f"session switched to {session}" if session else "session switched"
+
+    def _on_apply_sddm(self) -> None:
+        theme = str(
+            self.sddm_theme_combo.currentData() or self.sddm_theme_combo.currentText()
+        ).strip()
+        if not theme:
+            self._report_error("no SDDM theme selected", "MISSING_ARGUMENT")
+            return
+        if self._sddm_installed.get(theme, True):
+            self._dispatch(["sddm", "switch", theme], on_success=self._after_sddm)
+            return
+        self._dispatch(
+            ["sddm", "install", theme],
+            on_success=lambda data, theme=theme: self._after_sddm_install(theme),
+        )
+
+    def _after_sddm_install(self, theme: str) -> str:
+        self._dispatch(["sddm", "switch", theme], on_success=self._after_sddm)
+        return f"installed SDDM theme {theme}"
+
+    def _after_sddm(self, data: dict[str, Any]) -> str:
+        self.refresh_all()
+        theme = data.get("theme")
+        return f"SDDM theme: {theme}" if theme else "SDDM theme updated"
+
+    def _on_apply_grub_mode(self) -> None:
+        mode = str(
+            self.grub_mode_combo.currentData() or self.grub_mode_combo.currentText()
+        ).strip()
+        if not mode:
+            self._report_error("no GRUB theme mode selected", "MISSING_ARGUMENT")
+            return
+        self._dispatch(
+            ["bootloader", "theme", "--mode", mode], on_success=self._after_grub_mode
+        )
+
+    def _after_grub_mode(self, data: dict[str, Any]) -> str:
+        self.refresh_all()
+        mode = data.get("mode")
+        return f"GRUB theme mode: {mode}" if mode else "GRUB theme updated"
 
     def _on_push_blueprint(self) -> None:
         self._dispatch(
@@ -920,22 +1432,58 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--tray", action="store_true", help="start straight into the tray icon"
     )
+    parser.add_argument(
+        "--tutorial",
+        action="store_true",
+        help="open the interactive welcome tutorial",
+    )
+    parser.add_argument(
+        "--tutorial-autostart",
+        action="store_true",
+        help="open the welcome tutorial unless disabled in @persist",
+    )
     parser.add_argument("--config-dir", type=Path, default=None, help="blueprint directory")
     parser.add_argument("--persist-dir", type=Path, default=None, help="persistence mount")
     return parser
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def _query_tutorial_disabled(bridge: CliBridge) -> bool:
+    """``tutorial status`` lookup; unknown/broken state counts as enabled.
+
+    A failing query must never swallow the first-boot onboarding, so errors
+    degrade to ``False`` (tutorial enabled).
+    """
+
+    try:
+        data = bridge.invoke(["tutorial", "status"])
+    except EphemerosError:
+        return False
+    return bool(data.get("disabled")) if isinstance(data, dict) else False
+
+
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    tutorial_handler: Callable[[TutorialDialog], Any] | None = None,
+) -> int:
     args = build_arg_parser().parse_args(
         [str(part) for part in (sys.argv[1:] if argv is None else argv)]
     )
+
+    bridge = CliBridge(config_dir=args.config_dir, persist_dir=args.persist_dir)
+
+    want_tutorial = bool(args.tutorial or args.tutorial_autostart)
+    tutorial_disabled = False
+    if want_tutorial:
+        tutorial_disabled = _query_tutorial_disabled(bridge)
+        if args.tutorial_autostart and tutorial_disabled:
+            return 0  # opted out in @persist: no UI, no event loop
 
     app = QApplication.instance() or QApplication(sys.argv)
     app.setApplicationName("ephemeros-ui")
     app.setApplicationDisplayName(APP_NAME)
     app.setDesktopFileName("ephemeros-ui")
 
-    bridge = CliBridge(config_dir=args.config_dir, persist_dir=args.persist_dir)
     window = MainWindow(bridge)
     if args.tray:
         window.hide()
@@ -944,6 +1492,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             window.showMinimized()
     else:
         window.show()
+    if want_tutorial:
+        dialog = TutorialDialog(
+            bridge, initial_disabled=bool(tutorial_disabled), parent=window
+        )
+        if tutorial_handler is not None:
+            tutorial_handler(dialog)
+        elif args.tutorial:
+            dialog.exec()
+        else:
+            dialog.show()
     return int(app.exec())
 
 

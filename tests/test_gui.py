@@ -45,6 +45,19 @@ permanent_paths: []
 default_preset: plain-hyprland
 """
 
+VARIANT_PRESET_YAML = """name: dev-work
+description: preset with two shell variants
+shell_variants:
+  lucid:
+    session: hyprland
+    dot_packages:
+    - waybar-lucid
+  caelestia:
+    session: hyprland
+    dot_packages:
+    - quickshell
+"""
+
 STATUS_DATA: dict[str, Any] = {
     "btrfs": {
         "active_baseline": "golden",
@@ -268,6 +281,51 @@ class CliBridgeArgvTests(unittest.TestCase):
             },
         )
 
+    def test_privileged_pairs_set(self) -> None:
+        self.assertEqual(
+            set(gui._PRIVILEGED_PAIRS),
+            {
+                ("pkg", "clean"),
+                ("sddm", "install"),
+                ("sddm", "switch"),
+                ("session", "switch"),
+                ("tutorial", "enable"),
+                ("tutorial", "disable"),
+            },
+        )
+
+    def test_pkexec_prepended_for_new_privileged_pairs(self) -> None:
+        bridge = gui.CliBridge()
+        with AsNonRoot():
+            for subargs in (
+                ["pkg", "clean"],
+                ["sddm", "install", "qylock"],
+                ["sddm", "switch", "astronaut"],
+                ["session", "switch", "hyprland", "--preset", "casual"],
+                ["tutorial", "enable"],
+                ["tutorial", "disable"],
+                ["bootloader", "theme", "--mode", "unified"],
+            ):
+                with self.subTest(subargs=subargs):
+                    self.assertTrue(bridge.needs_root(subargs))
+                    self.assertEqual(bridge.build_argv(subargs)[0], "pkexec")
+
+    def test_pkexec_omitted_for_new_read_only_pairs(self) -> None:
+        bridge = gui.CliBridge()
+        with AsNonRoot():
+            for subargs in (
+                ["sddm", "list"],
+                ["sddm", "status"],
+                ["session", "list"],
+                ["tutorial", "status"],
+                ["dots", "apply", "--preset", "casual", "--variant", "lucid"],
+            ):
+                with self.subTest(subargs=subargs):
+                    self.assertFalse(bridge.needs_root(subargs))
+                    argv = bridge.build_argv(subargs)
+                    self.assertEqual(argv[0], "ephemeros-ctl")
+                    self.assertNotIn("pkexec", argv)
+
     def test_pkexec_prepended_for_privileged_commands_as_non_root(self) -> None:
         bridge = gui.CliBridge()
         with AsNonRoot():
@@ -421,6 +479,7 @@ class MainWindowTestCase(unittest.TestCase):
         config_dir = Path(self.tmp.name) / "blueprint"
         (config_dir / "presets").mkdir(parents=True)
         (config_dir / "base.yaml").write_text(BASE_YAML, encoding="utf-8")
+        self.config_dir = config_dir
 
         self.executor = FakeExecutor()
         bridge = gui.CliBridge(
@@ -648,6 +707,174 @@ class MainWindowActionTests(MainWindowTestCase):
         self.assertIn("gh: not installed", message)
 
 
+class MainWindowDesktopControlsTests(MainWindowTestCase):
+    """T20 controls: variant switcher, session, SDDM themes, GRUB mode, tutorial."""
+
+    def refresh_with(self, **extra: Any) -> None:
+        status = dict(STATUS_DATA)
+        status.update(extra)
+        self.executor.responses[("status",)] = status
+        self.window.refresh_all()
+
+    def test_open_tutorial_button_opens_dialog(self) -> None:
+        self.click("open_tutorial_button")
+        dialog = self.grab(gui.TutorialDialog, "tutorial_dialog")
+        self.assertIs(dialog, self.window._tutorial_dialog)
+        self.assertGreaterEqual(dialog.tutorial_pages.count(), 4)
+        self.assertFalse(dialog.tutorial_back_button.isEnabled())
+        self.assertTrue(dialog.tutorial_next_button.isEnabled())
+        self.assertFalse(dialog.dont_show_again_check.isChecked())
+
+    def test_tutorial_button_reflects_persisted_disabled_state(self) -> None:
+        self.refresh_with(tutorial={"disabled": True})
+        self.assertTrue(self.window._tutorial_disabled)
+        self.click("open_tutorial_button")
+        dialog = self.grab(gui.TutorialDialog, "tutorial_dialog")
+        self.assertTrue(dialog.dont_show_again_check.isChecked())
+        self.assertTrue(dialog._initial_disabled)
+
+    def test_tray_menu_offers_show_tutorial(self) -> None:
+        texts = [action.text() for action in self.window._tray_menu().actions()]
+        self.assertIn("Show Tutorial", texts)
+        self.assertIn("Show / Hide", texts)
+        self.assertIn("Quit", texts)
+
+    def test_variant_combo_starts_at_preset_default(self) -> None:
+        from PySide6.QtWidgets import QComboBox
+
+        combo = self.grab(QComboBox, "variant_combo")
+        self.assertEqual(combo.count(), 1)  # no presets on disk in the fixture
+        self.assertEqual(combo.itemText(0), "(preset default)")
+        self.assertEqual(combo.currentData(), "")
+
+    def test_variant_combo_passes_variant_flag(self) -> None:
+        from PySide6.QtWidgets import QComboBox
+
+        preset_dir = self.config_dir / "presets" / "dev-work"
+        preset_dir.mkdir(parents=True)
+        (preset_dir / "preset.yaml").write_text(VARIANT_PRESET_YAML, encoding="utf-8")
+        self.window.refresh_all()  # active preset is dev-work
+
+        combo = self.grab(QComboBox, "variant_combo")
+        texts = [combo.itemText(index) for index in range(combo.count())]
+        self.assertEqual(texts, ["(preset default)", "caelestia", "lucid"])
+
+        combo.setCurrentIndex(combo.findData("lucid"))
+        self.click("hot_swap_button")
+        argv = self.executor.last_argv("dots", "apply")
+        self.assertEqual(argv[0], "ephemeros-ctl")
+        self.assertEqual(
+            subargv(argv), ["dots", "apply", "--preset", "dev-work", "--variant", "lucid"]
+        )
+
+    def test_preset_change_resets_variant_combo(self) -> None:
+        from PySide6.QtWidgets import QComboBox
+
+        preset_dir = self.config_dir / "presets" / "dev-work"
+        preset_dir.mkdir(parents=True)
+        (preset_dir / "preset.yaml").write_text(VARIANT_PRESET_YAML, encoding="utf-8")
+        self.window.refresh_all()
+        variant = self.grab(QComboBox, "variant_combo")
+        variant.setCurrentIndex(variant.findData("caelestia"))
+        self.grab(QComboBox, "preset_combo").setCurrentText("plain-hyprland")
+        self.assertEqual(variant.count(), 1)  # plain-hyprland declares no variants here
+        self.assertEqual(variant.currentData(), "")
+
+    def test_session_switch_uses_pkexec(self) -> None:
+        from PySide6.QtWidgets import QComboBox
+
+        combo = self.grab(QComboBox, "session_combo")
+        if combo.findData("hyprland") < 0:
+            combo.addItem("hyprland (wayland)", "hyprland")
+        combo.setCurrentIndex(combo.findData("hyprland"))
+        self.click("switch_session_button")
+        argv = self.executor.last_argv("session", "switch")
+        self.assertEqual(argv[0], "pkexec")
+        # active preset from status is appended
+        self.assertEqual(
+            subargv(argv), ["session", "switch", "hyprland", "--preset", "dev-work"]
+        )
+
+    def test_apply_sddm_switches_theme_without_installing(self) -> None:
+        from PySide6.QtWidgets import QComboBox
+
+        combo = self.grab(QComboBox, "sddm_theme_combo")
+        self.assertEqual(
+            [combo.itemText(i) for i in range(combo.count())],
+            ["astronaut", "qylock", "silent"],
+        )
+        combo.setCurrentIndex(combo.findData("qylock"))
+        self.click("apply_sddm_button")
+        argv = self.executor.last_argv("sddm", "switch")
+        self.assertEqual(argv[0], "pkexec")
+        self.assertEqual(subargv(argv), ["sddm", "switch", "qylock"])
+        self.assertEqual(self.executor.count("sddm", "install"), 0)
+
+    def test_apply_sddm_installs_missing_theme_first(self) -> None:
+        from PySide6.QtWidgets import QComboBox
+
+        self.refresh_with(
+            sddm={
+                "themes": [
+                    {"name": "astronaut", "installed": False},
+                    {"name": "qylock", "installed": True},
+                ]
+            },
+            themes={"grub_mode": "preset-sync", "sddm_theme": "astronaut"},
+        )
+        combo = self.grab(QComboBox, "sddm_theme_combo")
+        self.assertEqual(combo.currentData(), "astronaut")
+        self.click("apply_sddm_button")
+        theme_calls = [
+            call[:2]
+            for call in self.executor.subcalls()
+            if call[:2] in (["sddm", "install"], ["sddm", "switch"])
+        ]
+        self.assertEqual(theme_calls, [["sddm", "install"], ["sddm", "switch"]])
+        install_argv = self.executor.last_argv("sddm", "install")
+        switch_argv = self.executor.last_argv("sddm", "switch")
+        self.assertEqual(subargv(install_argv), ["sddm", "install", "astronaut"])
+        self.assertEqual(subargv(switch_argv), ["sddm", "switch", "astronaut"])
+        self.assertEqual(install_argv[0], "pkexec")
+        self.assertEqual(switch_argv[0], "pkexec")
+
+    def test_apply_grub_mode_uses_pkexec_bootloader_theme(self) -> None:
+        from PySide6.QtWidgets import QComboBox
+
+        combo = self.grab(QComboBox, "grub_mode_combo")
+        self.assertEqual(
+            [combo.itemText(i) for i in range(combo.count())],
+            ["preset-sync", "unified"],
+        )
+        combo.setCurrentIndex(combo.findData("unified"))
+        self.click("apply_grub_theme_button")
+        argv = self.executor.last_argv("bootloader", "theme")
+        self.assertEqual(argv[0], "pkexec")
+        self.assertEqual(subargv(argv), ["bootloader", "theme", "--mode", "unified"])
+
+    def test_status_populates_session_grub_and_sddm_widgets(self) -> None:
+        from PySide6.QtWidgets import QComboBox
+
+        self.refresh_with(
+            tutorial={"disabled": True},
+            session={"active": "hyprland"},
+            themes={"grub_mode": "unified", "sddm_theme": "qylock"},
+        )
+        self.assertEqual(self.grab(QComboBox, "session_combo").currentData(), "hyprland")
+        self.assertEqual(self.grab(QComboBox, "grub_mode_combo").currentData(), "unified")
+        self.assertEqual(
+            self.grab(QComboBox, "sddm_theme_combo").currentData(), "qylock"
+        )
+
+    def test_startup_without_tutorial_keys_degrades_gracefully(self) -> None:
+        # STATUS_DATA fixture omits tutorial/session/themes keys entirely.
+        self.assertEqual(self.executor.count("tutorial"), 0)
+        self.assertEqual(self.executor.count("sddm"), 0)
+        self.assertEqual(self.executor.count("session"), 0)
+        self.assertEqual(self.executor.count("bootloader"), 0)
+        self.assertFalse(self.window._tutorial_disabled)
+
+
 class MainWindowThreadedTests(MainWindowTestCase):
     synchronous = False
 
@@ -669,6 +896,111 @@ class MainWindowLifecycleTests(MainWindowTestCase):
         self.window.quit()
         self.assertTrue(self.window._pool.waitForDone(10))
         self.assertFalse(self.window.isVisible())
+
+
+# --------------------------------------------------------------------------
+# TutorialDialog
+# --------------------------------------------------------------------------
+
+
+class TutorialDialogTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.app = gui.QApplication.instance() or gui.QApplication([])
+        self._euid = mock.patch.object(gui.os, "geteuid", return_value=1000)
+        self._euid.start()
+        self.addCleanup(self._euid.stop)
+        self.executor = FakeExecutor()
+        self.bridge = gui.CliBridge(executor=self.executor)
+
+    def make_dialog(self, **kwargs: Any) -> gui.TutorialDialog:
+        dialog = gui.TutorialDialog(self.bridge, synchronous=True, **kwargs)
+        self.addCleanup(dialog.close)
+        return dialog
+
+    def test_dialog_contract(self) -> None:
+        dialog = self.make_dialog()
+        self.assertEqual(dialog.objectName(), "tutorial_dialog")
+        self.assertEqual(dialog.tutorial_pages.objectName(), "tutorial_pages")
+        self.assertGreaterEqual(dialog.tutorial_pages.count(), 4)
+        self.assertFalse(dialog.dont_show_again_check.isChecked())
+
+    def test_page_content_mentions_core_concepts(self) -> None:
+        dialog = self.make_dialog()
+        texts = []
+        for index in range(dialog.tutorial_pages.count()):
+            page = dialog.tutorial_pages.widget(index)
+            for label in page.findChildren(gui.QLabel):
+                texts.append(label.text())
+        blob = " ".join(texts)
+        for token in (
+            "@golden-root",
+            "@persist",
+            "casual",
+            "focus-niri",
+            "preset-sync",
+            "unified",
+            "astronaut",
+            "qylock",
+            "silent",
+            "ephemeros-ctl",
+        ):
+            self.assertIn(token, blob)
+
+    def test_next_and_back_navigate_pages(self) -> None:
+        dialog = self.make_dialog()
+        self.assertEqual(dialog.tutorial_pages.currentIndex(), 0)
+        self.assertFalse(dialog.tutorial_back_button.isEnabled())
+        dialog.tutorial_next_button.click()
+        self.assertEqual(dialog.tutorial_pages.currentIndex(), 1)
+        self.assertTrue(dialog.tutorial_back_button.isEnabled())
+        for _ in range(dialog.tutorial_pages.count()):
+            dialog.tutorial_next_button.click()
+        self.assertEqual(
+            dialog.tutorial_pages.currentIndex(), dialog.tutorial_pages.count() - 1
+        )
+        self.assertFalse(dialog.tutorial_next_button.isEnabled())
+        dialog.tutorial_back_button.click()
+        self.assertEqual(dialog.tutorial_pages.currentIndex(), 2)
+
+    def test_dont_show_again_finishes_with_pkexec_tutorial_disable(self) -> None:
+        dialog = self.make_dialog()
+        dialog.dont_show_again_check.setChecked(True)
+        dialog.tutorial_finish_button.click()
+        argv = self.executor.last_argv("tutorial", "disable")
+        self.assertEqual(argv[0], "pkexec")
+        self.assertEqual(subargv(argv), ["tutorial", "disable"])
+        self.assertEqual(self.executor.count("tutorial", "enable"), 0)
+        self.assertEqual(
+            dialog.result(), gui.QDialog.DialogCode.Accepted
+        )
+        self.assertFalse(dialog.isVisible())
+
+    def test_leaving_unchecked_runs_no_tutorial_command(self) -> None:
+        dialog = self.make_dialog()
+        dialog.tutorial_finish_button.click()
+        self.assertEqual(self.executor.count("tutorial"), 0)
+        self.assertEqual(dialog.result(), gui.QDialog.DialogCode.Accepted)
+
+    def test_unchecking_when_initially_disabled_re_enables(self) -> None:
+        dialog = self.make_dialog(initial_disabled=True)
+        self.assertTrue(dialog.dont_show_again_check.isChecked())
+        dialog.dont_show_again_check.setChecked(False)
+        dialog.tutorial_finish_button.click()
+        argv = self.executor.last_argv("tutorial", "enable")
+        self.assertEqual(argv[0], "pkexec")
+        self.assertEqual(subargv(argv), ["tutorial", "enable"])
+        self.assertEqual(self.executor.count("tutorial", "disable"), 0)
+
+    def test_threaded_finish_still_dispatches_disable(self) -> None:
+        dialog = gui.TutorialDialog(self.bridge, synchronous=False)
+        self.addCleanup(dialog.close)
+        dialog.dont_show_again_check.setChecked(True)
+        dialog.tutorial_finish_button.click()
+        dialog._pool.waitForDone(5000)
+        self.app.processEvents()
+        argv = self.executor.last_argv("tutorial", "disable")
+        self.assertEqual(argv[0], "pkexec")
+        self.assertEqual(subargv(argv), ["tutorial", "disable"])
 
 
 # --------------------------------------------------------------------------
@@ -725,6 +1057,115 @@ class MainEntrypointTests(unittest.TestCase):
         self.assertEqual(str(bridge.config_dir), "/tmp/ui-cfg")
         self.assertEqual(str(bridge.persist_dir), "/tmp/ui-persist")
         self.assertIsNone(bridge.top_mount)
+
+
+class MainTutorialEntrypointTests(unittest.TestCase):
+    """``--tutorial`` / ``--tutorial-autostart`` gating in ``gui.main``."""
+
+    def _run(
+        self,
+        argv: list[str],
+        *,
+        status: dict[str, Any] | None = None,
+        error: Exception | None = None,
+    ):
+        with mock.patch.object(gui, "QApplication") as app_cls, mock.patch.object(
+            gui, "MainWindow"
+        ) as window_cls, mock.patch.object(
+            gui, "TutorialDialog"
+        ) as dialog_cls, mock.patch.object(gui, "CliBridge") as bridge_cls:
+            app_cls.instance.return_value = None
+            app_cls.return_value.exec.return_value = 0
+            window_cls.return_value.tray_icon = None
+            bridge = bridge_cls.return_value
+            if error is not None:
+                bridge.invoke.side_effect = error
+            else:
+                bridge.invoke.return_value = status if status is not None else {}
+            handled: list = []
+            code = gui.main(argv, tutorial_handler=handled.append)
+        self.calls = {
+            "app_exec": app_cls.return_value.exec.call_count,
+            "window": window_cls.call_count,
+            "dialog": dialog_cls.call_count,
+            "dialog_instance": dialog_cls.return_value,
+            "dialog_kwargs": (
+                dialog_cls.call_args.kwargs if dialog_cls.call_count else {}
+            ),
+            "bridge_subargs": [
+                call.args[0] for call in bridge.invoke.call_args_list
+            ],
+            "handled": handled,
+            "window_instance": window_cls.return_value,
+        }
+        return code
+
+    def test_tutorial_flag_opens_dialog_even_when_disabled(self) -> None:
+        code = self._run(["--tutorial"], status={"disabled": True})
+        self.assertEqual(code, 0)
+        self.assertEqual(self.calls["bridge_subargs"], [["tutorial", "status"]])
+        self.assertEqual(self.calls["window"], 1)
+        self.assertEqual(self.calls["dialog"], 1)
+        self.assertTrue(self.calls["dialog_kwargs"].get("initial_disabled"))
+        self.assertIs(
+            self.calls["dialog_kwargs"].get("parent"), self.calls["window_instance"]
+        )
+        self.assertEqual(self.calls["handled"], [self.calls["dialog_instance"]])
+        self.assertEqual(self.calls["app_exec"], 1)
+
+    def test_tutorial_autostart_skips_everything_when_disabled(self) -> None:
+        code = self._run(["--tutorial-autostart"], status={"disabled": True})
+        self.assertEqual(code, 0)
+        self.assertEqual(self.calls["window"], 0)
+        self.assertEqual(self.calls["dialog"], 0)
+        self.assertEqual(self.calls["app_exec"], 0)
+        self.assertEqual(self.calls["handled"], [])
+        self.assertEqual(self.calls["bridge_subargs"], [["tutorial", "status"]])
+
+    def test_tutorial_autostart_opens_dialog_when_enabled(self) -> None:
+        code = self._run(["--tutorial-autostart"], status={"disabled": False})
+        self.assertEqual(code, 0)
+        self.assertEqual(self.calls["window"], 1)
+        self.assertEqual(self.calls["dialog"], 1)
+        self.assertFalse(self.calls["dialog_kwargs"].get("initial_disabled"))
+        self.assertEqual(len(self.calls["handled"]), 1)
+        self.assertEqual(self.calls["app_exec"], 1)
+
+    def test_broken_tutorial_status_still_onboards(self) -> None:
+        code = self._run(
+            ["--tutorial-autostart"],
+            error=EphemerosError("no ephemeros-ctl", code="EXECUTION_FAILED"),
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(self.calls["dialog"], 1)
+        self.assertFalse(self.calls["dialog_kwargs"].get("initial_disabled"))
+        self.assertEqual(self.calls["handled"], [self.calls["dialog_instance"]])
+
+    def test_no_tutorial_flags_never_query_status_gate(self) -> None:
+        code = self._run([])
+        self.assertEqual(code, 0)
+        self.assertEqual(self.calls["bridge_subargs"], [])
+        self.assertEqual(self.calls["dialog"], 0)
+        self.assertEqual(self.calls["window"], 1)
+
+    def test_arg_parser_tutorial_flags(self) -> None:
+        parser = gui.build_arg_parser()
+        defaults = parser.parse_args([])
+        self.assertFalse(defaults.tutorial)
+        self.assertFalse(defaults.tutorial_autostart)
+        args = parser.parse_args(["--tutorial", "--tutorial-autostart"])
+        self.assertTrue(args.tutorial)
+        self.assertTrue(args.tutorial_autostart)
+        helps = {
+            action.dest: action.help
+            for action in parser._actions
+            if getattr(action, "help", None)
+        }
+        self.assertEqual(helps["tutorial"], "open the interactive welcome tutorial")
+        self.assertEqual(
+            helps["tutorial_autostart"],
+            "open the welcome tutorial unless disabled in @persist",
+        )
 
 
 # --------------------------------------------------------------------------
