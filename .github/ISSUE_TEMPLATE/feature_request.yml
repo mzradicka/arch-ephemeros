@@ -1,0 +1,90 @@
+name: Feature request
+description: Propose a new capability, preset behaviour, or workflow improvement
+title: "[feat]: "
+labels:
+  - enhancement
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Proposals that keep the promise of the project are most likely to land:
+        minimal plain Arch, Btrfs CoW resets, a `@persist` divide, hot-swappable
+        Hyprland presets, and secret-free GitHub blueprint sync.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem this solves
+      description: What can you not do today, and what do you lose because of it?
+      placeholder: |
+        As a ... I want to ... so that ...
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Affected area
+      multiple: true
+      options:
+        - ephemeros-ctl (CLI surface)
+        - ephemeros-ui (GUI)
+        - install.sh
+        - scripts/bootstrap.sh
+        - ISO profile (iso/)
+        - scripts/vm-test.sh (QEMU harness)
+        - mkinitcpio hook / early-boot reset
+        - bootloader entries (systemd-boot / limine)
+        - "@persist bindings"
+        - blueprint schema (base.yaml / preset.yaml / projects.yaml)
+        - GitHub sync (pull / push / repos)
+        - CI / release workflows
+        - Documentation
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed design
+      description: |
+        Commands and flags you imagine, with exact syntax. New CLI verbs should
+        follow `ephemeros-ctl <group> <action>` and return the strict
+        `{"ok": ..., "data"|"error"}` envelope under `--json`.
+      placeholder: |
+        $ ephemeros-ctl <verb> --flag value
+        $ ephemeros-ctl --json <verb>
+        { "ok": true, "data": { ... } }
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Existing tools or workarounds (Hyprland config, snapper, distrobox, plain `git`, ...)
+
+  - type: textarea
+    id: persistence
+    attributes:
+      label: Ephemeral vs. persistent impact
+      description: |
+        Which side of the divide does this touch? Name the Btrfs subvolumes
+        (`@golden-root`, `@golden-home`, `@presets/*`, `@persist`) and the files
+        under `/persist/.state/` involved.
+
+  - type: textarea
+    id: security
+    attributes:
+      label: Security and credential review
+      description: |
+        Can this feature leak anything to a git remote or to GitHub? How is the
+        secret gate in `ephemeros-ctl blueprint push` respected?
+
+  - type: checkboxes
+    id: contributions
+    attributes:
+      label: Help wanted
+      options:
+        - label: I would like to implement this and am willing to open a PR
+          required: false
+        - label: I am fine with this living in a blueprint repo/preset instead of the core
+          required: false

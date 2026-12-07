@@ -1,0 +1,274 @@
+name: Release
+
+# Releases are cut from tags (v0.1.0, v1.2.3-rc1, ...). The same job can be run
+# manually via "Run workflow" to produce the install.sh + sdist/wheel bundle and
+# an optional ISO without publishing it from a tag.
+#
+# ISO builds need root *and* working loop devices. On GitHub-hosted runners an
+# Arch container can create loop devices, but when they are restricted the
+# mkarchiso step is allowed to fail (continue-on-error) so the release still
+# ships install.sh, the source tarball, the wheel and all checksums.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: Release tag to create/update (e.g. v0.1.0)
+        required: false
+        default: v0.1.0
+      prerelease:
+        description: Mark the GitHub release as a pre-release
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  checks:
+    name: Checks (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.13"]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install Qt runtime libraries (offscreen platform plugin)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libegl1 libgl1 libxkbcommon0 libfontconfig1 libdbus-1-3
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "PyYAML>=6.0" "PySide6>=6.6"
+
+      - name: Byte-compile all Python sources
+        run: python3 -m compileall -q src tests scripts/vm_serial_driver.py
+
+      - name: Bash syntax check (installers, hooks, ISO profile)
+        run: >-
+          bash -n install.sh scripts/bootstrap.sh scripts/build-iso.sh scripts/vm-test.sh
+          system/mkinitcpio/install/ephemeros system/mkinitcpio/hooks/ephemeros
+          iso/profiledef.sh iso/airootfs/usr/local/bin/ephemeros-live-setup
+
+      - name: Unit tests (unittest, Qt offscreen)
+        run: QT_QPA_PLATFORM=offscreen PYTHONPATH=src python3 -m unittest discover -s tests -v
+
+      - name: Validate the ArchISO profile overlay
+        run: bash scripts/build-iso.sh --check
+
+      - name: Secret-leak scan (tracked files)
+        run: |
+          set -uo pipefail
+          # Real credential prefixes: zero tolerance anywhere in the tree.
+          token='ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}'
+          # PEM headers: tests/ fixtures deliberately carry synthetic keys.
+          pem='-----BEGIN [A-Z ]*PRIVATE KEY-----'
+          namepattern='(^|/)\.env([.-]|$)|\.(pem|key)$|id_(rsa|ed25519)|(^|/)account\.yaml$|(^|/)local-config\.yaml$'
+          status=0
+          if git grep -InE -- "${token}" -- .; then
+            echo "::error::credential/token pattern found in tracked files"
+            status=1
+          fi
+          if git grep -InE -- "${pem}" -- . ':(exclude)tests'; then
+            echo "::error::PEM private-key header found in tracked non-test files"
+            status=1
+          fi
+          if git ls-files | grep -Eq -- "${namepattern}"; then
+            echo "::error::secret-looking file is tracked:"
+            git ls-files | grep -E -- "${namepattern}"
+            status=1
+          fi
+          exit "${status}"
+
+  package:
+    name: Package install.sh + source tarball
+    needs: checks
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Resolve the release version
+        id: version
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ] && [ -n "${{ github.event.inputs.tag_name }}" ]; then
+            tag="${{ github.event.inputs.tag_name }}"
+          fi
+          case "${tag}" in
+            v*) version="${tag#v}" ;;
+            *)  version="${tag}" ;;
+          esac
+          echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
+
+      - name: Build the sdist and wheel
+        run: |
+          python -m pip install --upgrade pip build
+          python3 -m build --sdist --wheel --outdir dist/
+
+      - name: Warn when the tag and pyproject version differ
+        run: |
+          declared="$(python3 -c 'import tomllib,pathlib; print(tomllib.loads(pathlib.Path("pyproject.toml").read_text())["project"]["version"])')"
+          if [ "${declared}" != "${VERSION}" ]; then
+            echo "::warning::tag version ${VERSION} differs from pyproject.toml version ${declared}; the artifacts keep the pyproject version"
+          fi
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+
+      - name: Ship install.sh with the release bundle
+        run: |
+          install -Dm755 install.sh dist/install.sh
+          echo "arch-ephemeros ${VERSION} (tag ${TAG})" \
+            > dist/RELEASE-NOTES.txt
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+          VERSION: ${{ steps.version.outputs.version }}
+
+      - name: Checksums (per file + SHA256SUMS)
+        run: |
+          rm -f dist/SHA256SUMS
+          find dist -maxdepth 1 -type f ! -name '*.sha256' -print0 |
+            while IFS= read -r -d '' file; do
+              (cd dist && sha256sum -- "$(basename "${file}")" > "$(basename "${file}").sha256")
+            done
+          (cd dist && rm -f SHA256SUMS && sha256sum -- ./* > SHA256SUMS)
+          cat dist/SHA256SUMS
+
+      - name: Upload the dist artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist
+          if-no-files-found: error
+
+  iso:
+    name: ISO from an Arch container (best effort)
+    needs: checks
+    runs-on: ubuntu-latest
+    # `archlinux:base-devel` image; privileged + /dev so mkarchiso can create
+    # loop devices. Where loop devices are restricted the ISO step below is
+    # allowed to fail without breaking the release.
+    container:
+      image: archlinux/archlinux:base-devel
+      options: --privileged
+
+    steps:
+      - name: Install archiso and git
+        run: |
+          pacman -Syu --noconfirm --needed archiso git
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve the release version
+        id: version
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ] && [ -n "${{ github.event.inputs.tag_name }}" ]; then
+            tag="${{ github.event.inputs.tag_name }}"
+          fi
+          case "${tag}" in
+            v*) version="${tag#v}" ;;
+            *)  version="${tag}" ;;
+          esac
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
+
+      - name: Validate the ArchISO profile overlay
+        run: bash scripts/build-iso.sh --check
+
+      - name: Check loop device availability
+        run: |
+          modprobe loop 2>/dev/null || true
+          if [ -e /dev/loop-control ]; then
+            echo "loop control device present"
+          else
+            echo "::warning::no /dev/loop-control in this container; the mkarchiso step will most likely fail and is skipped-by-tolerance"
+          fi
+          ls -l /dev/loop* 2>/dev/null || true
+
+      - name: Build the ISO with mkarchiso
+        continue-on-error: true
+        run: bash scripts/build-iso.sh --out build --work work/iso --version "${VERSION}"
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+
+      - name: Upload the ISO artifact (optional)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: iso
+          path: |
+            build/arch-ephemeros-*.iso
+            build/arch-ephemeros-*.iso.sha256
+          if-no-files-found: ignore
+
+  release:
+    name: Publish GitHub release
+    needs: [package, iso]
+    if: always() && needs.package.result == 'success'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download the dist bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+
+      - name: Download the ISO artifact (may be absent)
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: iso
+          path: iso
+
+      - name: Collect release files
+        run: |
+          mkdir -p dist
+          if [ -d iso ] && [ -n "$(ls -A iso 2>/dev/null)" ]; then
+            cp -a iso/. dist/
+          else
+            echo "::notice::no ISO artifact produced by the container job; releasing install.sh + sdist + wheel + checksums only"
+          fi
+          rm -rf iso
+          ls -l dist
+
+      - name: Publish the release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.tag_name || github.ref_name }}
+          files: dist/*
+          fail_on_unmatched_files: false
+          generate_release_notes: true
+          prerelease: ${{ github.event.inputs.prerelease == 'true' }}

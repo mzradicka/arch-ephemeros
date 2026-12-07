@@ -1,0 +1,103 @@
+name: Bug report
+description: Report broken behaviour in the installer, bootstrap, CLI, GUI, ISO or VM harness
+title: "[bug]: "
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the report. arch-ephemeros is an alpha project; the more
+        exact the reproduction, the faster the fix.
+
+        **Never paste real tokens, private keys, or the contents of
+        `/persist/.state/account.yaml` into an issue.** Redact them first.
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      description: Which part is misbehaving?
+      multiple: true
+      options:
+        - install.sh
+        - scripts/bootstrap.sh
+        - scripts/build-iso.sh (live/installer ISO)
+        - scripts/vm-test.sh (QEMU/KVM harness)
+        - ephemeros-ctl (CLI)
+        - ephemeros-ui (PySide6 GUI)
+        - mkinitcpio ephemeros hook (early-boot reset)
+        - systemd units / polkit rule
+        - blueprint-template
+        - CI / release workflows
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: "`ephemeros-ctl --version`, the release tag, or `git rev-parse --short HEAD`"
+      placeholder: "0.1.0"
+    validations:
+      required: true
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: |
+        Where did this happen? A live ISO session, a bootstrapped host, or a QEMU VM.
+        Include the exact commands used (`install.sh` / `bootstrap.sh` flags matter).
+      value: |
+        - Install path: (live ISO / bootstrap.sh / install.sh)
+        - Host: (bare metal model or QEMU + flags)
+        - Filesystem: (`btrfs filesystem show`, `btrfs subvolume list /`)
+        - Bootloader: (systemd-boot | limine)
+        - Kernel: (`uname -r`)
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: A minimal, copy-pasteable sequence. `--dry-run` output is welcome.
+      placeholder: |
+        1. Run `sudo ephemeros-ctl dots apply --preset dev-work`
+        2. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expectation
+    attributes:
+      label: Expected vs. actual behaviour
+      placeholder: |
+        Expected: ...
+        Actual: ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Relevant diagnostics
+      description: |
+        Please attach, do not summarize. Machine-readable output is best.
+      render: shell
+      placeholder: |
+        $ ephemeros-ctl --json status
+        $ ephemeros-ctl diff
+        $ journalctl -b -p warning --no-pager | tail -n 50
+        $ sudo systemctl status ephemeros-persist-prepare.service --no-pager
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Confirmations
+      options:
+        - label: I redacted every credential, token and private key from this report
+          required: true
+        - label: "`bash scripts/build-iso.sh --check` and `QT_QPA_PLATFORM=offscreen PYTHONPATH=src python3 -m unittest discover -s tests -v` were run (state results in a comment if they fail)"
+          required: false
