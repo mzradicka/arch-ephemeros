@@ -51,7 +51,7 @@ REQUIRED_PACMAN = (
     "github-cli",
     "python",
     "python-yaml",
-    "python-pyside6",
+    "pyside6",
     "sudo",
 )
 

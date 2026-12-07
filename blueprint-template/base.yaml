@@ -22,7 +22,7 @@ packages:
     - github-cli
     - python
     - python-yaml
-    - python-pyside6
+    - pyside6
     - hyprland
     - kitty
     - xdg-desktop-portal-hyprland
@@ -44,7 +44,7 @@ protected_packages:
   - hyprland
   - python
   - python-yaml
-  - python-pyside6
+  - pyside6
   - sudo
   - polkit
   - glibc

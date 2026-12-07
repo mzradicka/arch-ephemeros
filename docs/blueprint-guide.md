@@ -58,7 +58,7 @@ missing keys take the documented default.
 The bundled template declares a genuinely minimal system: `base`, `linux`,
 `linux-firmware`, `btrfs-progs`, `mkinitcpio`, `systemd`, `networkmanager`,
 `sudo`, `polkit`, `git`, `github-cli`, `python`, `python-yaml`,
-`python-pyside6`, `hyprland`, `kitty`, the two XDG portals, and the PipeWire
+`pyside6`, `hyprland`, `kitty`, the two XDG portals, and the PipeWire
 stack — plain Arch repositories, no vendor packages.
 
 `bootstrap.sh` adds its own `REQUIRED_PACKAGES` to the parsed list
