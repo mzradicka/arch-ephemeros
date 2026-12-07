@@ -1,0 +1,17 @@
+# Persistent git checkouts that survive resets.
+#
+# Example entry (keep personal repository URLs out of a published template):
+#
+#   projects:
+#     - name: my-project
+#       repo: https://github.com/<owner>/<repo>.git
+#       path: /persist/projects/my-project
+#       branch: main
+#       permanent: true
+version: 1
+
+permanent_paths:
+  - /persist/projects
+  - /persist/data
+
+projects: []

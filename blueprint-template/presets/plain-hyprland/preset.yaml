@@ -1,0 +1,23 @@
+# Stock Hyprland desktop: tiling, Waybar and kitty only.
+name: plain-hyprland
+description: Plain Arch + Hyprland desktop with Waybar and kitty.
+
+packages:
+  pacman:
+    - hyprland
+    - waybar
+    - kitty
+    - wofi
+    - pavucontrol
+    - xdg-desktop-portal-hyprland
+    - qt5-wayland
+    - qt6-wayland
+  aur: []
+  flatpak: []
+
+dot_packages:
+  - hypr
+  - waybar
+  - kitty
+
+services: []

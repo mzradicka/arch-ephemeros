@@ -1,0 +1,60 @@
+# Machine-wide defaults for a plain Arch + Hyprland ephemeros host.
+version: 1
+
+username: arch
+hostname: ephemeros
+bootloader: systemd-boot
+auto_reset: false
+default_preset: plain-hyprland
+
+packages:
+  pacman:
+    - base
+    - linux
+    - linux-firmware
+    - btrfs-progs
+    - mkinitcpio
+    - systemd
+    - networkmanager
+    - sudo
+    - polkit
+    - git
+    - github-cli
+    - python
+    - python-yaml
+    - python-pyside6
+    - hyprland
+    - kitty
+    - xdg-desktop-portal-hyprland
+    - xdg-desktop-portal-gtk
+    - pipewire
+    - pipewire-pulse
+    - wireplumber
+  aur: []
+  flatpak: []
+
+# Never removed by ephemeral package cleanup, even if absent from a preset.
+protected_packages:
+  - base
+  - linux
+  - systemd
+  - btrfs-progs
+  - mkinitcpio
+  - networkmanager
+  - hyprland
+  - python
+  - python-yaml
+  - python-pyside6
+  - sudo
+  - polkit
+  - glibc
+  - filesystem
+  - pacman
+  - git
+  - bash
+
+# Paths bind-mounted from the persistence subvolume across resets.
+permanent_paths:
+  - /persist/projects
+  - /persist/data
+  - /persist/system

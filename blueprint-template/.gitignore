@@ -1,0 +1,11 @@
+# Local-only state: never commit machine-specific data.
+local/
+secrets/
+account.yaml
+hosts.yml
+
+# Environment / credential material.
+.env
+.env.*
+*.key
+*.pem
