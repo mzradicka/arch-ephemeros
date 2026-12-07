@@ -67,5 +67,6 @@ default_mount_handler() {
 }
 
 # shellcheck disable=SC1091
+set +eu
 . /hooks/ephemeros
 ephemeros_mount_handler /sysroot

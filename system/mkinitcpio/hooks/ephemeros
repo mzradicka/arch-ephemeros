@@ -99,15 +99,15 @@ ephemeros_mount_handler() {
     if [ -n "$_ephemeros_reset" ] && [ "$_ephemeros_reset" != "keep" ]; then
         _ephemeros_target="$_ephemeros_reset"
     elif [ -s "$_ephemeros_state/reset_target" ]; then
-        read -r _ephemeros_target < "$_ephemeros_state/reset_target"
+        read -r _ephemeros_target < "$_ephemeros_state/reset_target" || true
     else
         _ephemeros_auto_file=""
         if [ -s "$_ephemeros_state/auto_reset" ]; then
-            read -r _ephemeros_auto_file < "$_ephemeros_state/auto_reset"
+            read -r _ephemeros_auto_file < "$_ephemeros_state/auto_reset" || true
         fi
         if [ "$_ephemeros_auto" = "1" ] || [ "$_ephemeros_auto_file" = "1" ]; then
             if [ -s "$_ephemeros_state/default_reset_target" ]; then
-                read -r _ephemeros_target < "$_ephemeros_state/default_reset_target"
+                read -r _ephemeros_target < "$_ephemeros_state/default_reset_target" || true
             fi
             [ -n "$_ephemeros_target" ] || _ephemeros_target="golden"
         fi
