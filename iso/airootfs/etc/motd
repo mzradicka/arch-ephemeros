@@ -1,0 +1,24 @@
+
+ ========================================================================
+  Arch Ephemeros Live & Installer ISO (v0.1.0)
+ ========================================================================
+
+  This session is fully ephemeral -- everything outside the target disk
+  is discarded on reboot.
+
+  Install the ephemeral Arch system to disk:
+
+      # ephemeros-live-setup --disk /dev/vda
+
+  (wrapper around /opt/arch-ephemeros/scripts/bootstrap.sh;
+   run `ephemeros-live-setup --help` for flags, `--dry-run` for a plan)
+
+  Manage or inspect an installed ephemeros system:
+
+      # ephemeros-ctl --help
+
+  Tools preinstalled: parted, gdisk, mkfs.btrfs, btrfs-progs,
+  arch-install-scripts (pacstrap/arch-chroot), git, github-cli, python.
+  Networking: NetworkManager is running -- use `nmcli` or `nmtui`.
+
+ ========================================================================

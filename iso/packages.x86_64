@@ -1,0 +1,22 @@
+# Minimal plain Arch live environment for the ephemeral installer ISO.
+# No vendor repositories, no desktop bloat: the live session only needs
+# partitioning, btrfs, pacstrap and the bundled repo tooling.
+base
+linux
+linux-firmware
+mkinitcpio
+btrfs-progs
+dosfstools
+parted
+gptfdisk
+arch-install-scripts
+networkmanager
+git
+github-cli
+python
+python-yaml
+python-pip
+syslinux
+edk2-shell
+# systemd-boot is provided by the systemd package (bootctl); present in releng.
+systemd

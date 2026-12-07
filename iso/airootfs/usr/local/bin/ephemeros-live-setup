@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# ephemeros-live-setup -- live-ISO launcher for the arch-ephemeros installer.
+#
+# Thin wrapper around /opt/arch-ephemeros/scripts/bootstrap.sh: applies
+# sensible live-session defaults and passes all other arguments through.
+set -euo pipefail
+
+BOOTSTRAP="${EPHEMEROS_BOOTSTRAP:-/opt/arch-ephemeros/scripts/bootstrap.sh}"
+
+usage() {
+  cat <<'EOF'
+Usage: ephemeros-live-setup [BOOTSTRAP_OPTIONS...]
+
+Launches the arch-ephemeros installer (bootstrap.sh) bundled on the live
+ISO at /opt/arch-ephemeros. Unspecified options fall back to live defaults.
+
+Options:
+  -h, --help         Show this help and exit.
+  -n, --dry-run      Print the bootstrap.sh command that would run, exit 0.
+
+Defaults applied unless overridden by passed-through flags:
+  --user arch  --hostname ephemeros  --bootloader systemd-boot
+
+Examples:
+  ephemeros-live-setup --disk /dev/vda
+  ephemeros-live-setup --disk /dev/vda --preset dev-work --unattended
+EOF
+}
+
+args=("$@")
+dry_run=0
+for a in "${args[@]}"; do
+  case "$a" in
+    -h | --help) usage; exit 0 ;;
+    -n | --dry-run) dry_run=1 ;;
+  esac
+done
+
+has_flag() {
+  local want="$1" a
+  for a in "${args[@]}"; do
+    [[ "$a" == "$want" || "$a" == "$want="* ]] && return 0
+  done
+  return 1
+}
+
+cmd=(bash "$BOOTSTRAP")
+has_flag --user || cmd+=(--user arch)
+has_flag --hostname || cmd+=(--hostname ephemeros)
+has_flag --bootloader || cmd+=(--bootloader systemd-boot)
+cmd+=("${args[@]}")
+
+if [[ $dry_run -eq 1 ]]; then
+  echo "ephemeros-live-setup: dry run"
+  if [[ ! -f "$BOOTSTRAP" ]]; then
+    echo "note: $BOOTSTRAP is not present on this host (expected only on the built ISO)"
+  fi
+  echo "would execute: ${cmd[*]}"
+  exit 0
+fi
+
+if [[ ! -f "$BOOTSTRAP" ]]; then
+  echo "ephemeros-live-setup: error: installer not found at $BOOTSTRAP" >&2
+  echo "hint: boot the ISO built by scripts/build-iso.sh; the repo is bundled at /opt/arch-ephemeros" >&2
+  exit 1
+fi
+
+exec "${cmd[@]}"
