@@ -31,7 +31,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal, Mapping, Sequence
 
-from .config import atomic_write_text
+from .config import atomic_write_text, load_preset_config
 from .runner import CommandRunner, EphemerosError, SubprocessRunner
 
 __all__ = [
@@ -41,6 +41,10 @@ __all__ = [
     "DESKTOP_DAEMONS",
     "DOTS_DIRNAME",
     "HYPRLAND_SIGNATURE_ENV",
+    "KDE_FULL_SESSION_ENV",
+    "NIRI_DAEMONS",
+    "NIRI_SOCKET_ENV",
+    "XDG_CURRENT_DESKTOP_ENV",
     "DotfileApplyResult",
     "DotfileConflict",
     "DotfileConflictError",
@@ -63,6 +67,10 @@ BACKUP_DIRNAME = "backups"
 STATE_VERSION = 1
 HYPRLAND_SIGNATURE_ENV = "HYPRLAND_INSTANCE_SIGNATURE"
 DESKTOP_DAEMONS: tuple[str, ...] = ("waybar", "hyprpaper", "swaybg")
+NIRI_SOCKET_ENV = "NIRI_SOCKET"
+XDG_CURRENT_DESKTOP_ENV = "XDG_CURRENT_DESKTOP"
+KDE_FULL_SESSION_ENV = "KDE_FULL_SESSION"
+NIRI_DAEMONS: tuple[str, ...] = ("waybar", "swaybg", "swaync", "mako")
 # Never treated as dot-packages when the preset directory doubles as the root.
 EXCLUDED_PACKAGE_NAMES = frozenset({".git", ".github", ".state", "__pycache__"})
 
@@ -115,6 +123,7 @@ class DotfileApplyResult:
     removed: list[Path] = field(default_factory=list)
     backed_up: list[tuple[Path, Path]] = field(default_factory=list)
     reloaded_components: list[str] = field(default_factory=list)
+    variant: str = ""
 
 
 @dataclass
@@ -125,6 +134,7 @@ class DotfileDiff:
     active_links: dict[str, str] = field(default_factory=dict)
     broken_links: list[str] = field(default_factory=list)
     modified_targets: list[str] = field(default_factory=list)
+    active_variant: str | None = None
 
 
 # --------------------------------------------------------------------------
@@ -373,11 +383,13 @@ class _DotsState:
     active_preset: str | None = None
     links: dict[str, str] = field(default_factory=dict)
     backups: dict[str, str] = field(default_factory=dict)
+    active_variant: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "version": STATE_VERSION,
             "active_preset": self.active_preset,
+            "active_variant": self.active_variant,
             "links": dict(sorted(self.links.items())),
             "backups": dict(sorted(self.backups.items())),
         }
@@ -415,10 +427,12 @@ def _load_state(state_dir: Path) -> _DotsState:
             code="DOTFILE_STATE_INVALID",
         )
     preset = data.get("active_preset")
+    variant = data.get("active_variant")
     return _DotsState(
         active_preset=preset if isinstance(preset, str) and preset else None,
         links={str(dst): str(src) for dst, src in links.items()},
         backups={str(dst): str(bak) for dst, bak in backups.items()},
+        active_variant=variant if isinstance(variant, str) else "",
     )
 
 
@@ -487,17 +501,46 @@ def _backup(dst: Path, backup_root: Path, state: _DotsState, home: Path) -> tupl
     return dst, target
 
 
+def _resolve_variant_packages(
+    preset: Path, variant: str | None, packages: Sequence[str] | None
+) -> Sequence[str] | None:
+    """Decide which dot-packages to link (variant > explicit packages > preset)."""
+
+    if variant is not None:
+        cfg = load_preset_config(preset)
+        if variant not in cfg.shell_variants:
+            raise EphemerosError(
+                f"shell variant {variant!r} not found in preset {preset.name}",
+                code="SHELL_VARIANT_NOT_FOUND",
+            )
+        if packages is not None:
+            return packages
+        return cfg.shell_variants[variant].dot_packages
+    if packages is not None:
+        return packages
+    if (preset / PRESET_FILENAME).is_file():
+        cfg = load_preset_config(preset)
+        return cfg.dot_packages or None
+    return None
+
+
 def apply_dots(
     preset_dir: Path,
     home_dir: Path,
     state_dir: Path,
     *,
     packages: Sequence[str] | None = None,
+    variant: str | None = None,
     conflict_policy: ConflictPolicy = "backup",
     reload_hyprland: bool = True,
     runner: CommandRunner | None = None,
 ) -> DotfileApplyResult:
     """Stow a preset's dot-packages into *home_dir*.
+
+    Package resolution precedence: a named *variant*'s ``dot_packages`` from
+    ``preset.yaml`` (unless *packages* is also given), then an explicit
+    *packages* list, then the preset-level ``dot_packages``, then every
+    sub-directory below ``dots/``.
 
     ``conflict_policy`` decides what happens to pre-existing targets:
     ``"fail"`` aborts before touching anything, ``"backup"`` (default) moves
@@ -516,7 +559,8 @@ def apply_dots(
     state_dir = _abs(state_dir)
     preset_name = preset.name
 
-    plan = plan_stow_links(preset, home, packages)
+    resolved_packages = _resolve_variant_packages(preset, variant, packages)
+    plan = plan_stow_links(preset, home, resolved_packages)
     state = _load_state(state_dir)
 
     if conflict_policy == "fail":
@@ -559,7 +603,12 @@ def apply_dots(
 
     _save_state(
         state_dir,
-        _DotsState(active_preset=preset_name, links=links, backups=state.backups),
+        _DotsState(
+            active_preset=preset_name,
+            links=links,
+            backups=state.backups,
+            active_variant=variant or "",
+        ),
     )
 
     reloaded: list[str] = []
@@ -572,6 +621,7 @@ def apply_dots(
         removed=removed,
         backed_up=backed_up,
         reloaded_components=reloaded,
+        variant=variant or "",
     )
 
 
@@ -668,6 +718,7 @@ def diff_dots(home_dir: Path, state_dir: Path) -> DotfileDiff:
         active_links=dict(sorted(state.links.items())),
         broken_links=broken,
         modified_targets=modified,
+        active_variant=state.active_variant or None,
     )
 
 
@@ -676,35 +727,59 @@ def diff_dots(home_dir: Path, state_dir: Path) -> DotfileDiff:
 # --------------------------------------------------------------------------
 
 
+def _restart_daemon(runner: CommandRunner, daemon: str, command_env: dict[str, str] | None) -> bool:
+    """Restart *daemon* via ``pkill`` + detached ``nohup`` when it is running."""
+
+    probe = runner.run(["pgrep", "-x", daemon], check=False, env=command_env)
+    if probe.returncode != 0:
+        return False
+    runner.run(["pkill", "-x", daemon], check=False, env=command_env)
+    runner.run(
+        ["sh", "-c", f"nohup {daemon} >/dev/null 2>&1 &"],
+        check=False,
+        env=command_env,
+    )
+    return True
+
+
 def reload_desktop(
     runner: CommandRunner, env: Mapping[str, str] | None = None
 ) -> list[str]:
-    """Reload Hyprland and restart the tray/wallpaper daemons that run.
+    """Reload the running desktop and restart the tray/wallpaper daemons.
 
-    Outside a Hyprland session (no ``HYPRLAND_INSTANCE_SIGNATURE``) this is a
-    clean no-op so headless runs and installs never fail.
+    Hyprland (``HYPRLAND_INSTANCE_SIGNATURE``), Niri (``NIRI_SOCKET``) and
+    KDE/GNOME (``XDG_CURRENT_DESKTOP`` / ``KDE_FULL_SESSION``) are each probed
+    independently.  Outside any known session this is a clean no-op so
+    headless runs and installs never fail.
     """
 
     environ: Mapping[str, str] = os.environ if env is None else env
-    if not environ.get(HYPRLAND_SIGNATURE_ENV):
-        return []
-
+    command_env = None if env is None else dict(env)
     reloaded: list[str] = []
-    runner.run(["hyprctl", "reload"], check=False, env=None if env is None else dict(env))
-    reloaded.append("hyprland")
 
-    for daemon in DESKTOP_DAEMONS:
-        probe = runner.run(
-            ["pgrep", "-x", daemon], check=False, env=None if env is None else dict(env)
-        )
-        if probe.returncode != 0:
-            continue
-        runner.run(["pkill", "-x", daemon], check=False, env=None if env is None else dict(env))
+    if environ.get(HYPRLAND_SIGNATURE_ENV):
+        runner.run(["hyprctl", "reload"], check=False, env=command_env)
+        reloaded.append("hyprland")
+        for daemon in DESKTOP_DAEMONS:
+            if _restart_daemon(runner, daemon, command_env):
+                reloaded.append(daemon)
+
+    if environ.get(NIRI_SOCKET_ENV):
         runner.run(
-            ["sh", "-c", f"nohup {daemon} >/dev/null 2>&1 &"],
-            check=False,
-            env=None if env is None else dict(env),
+            ["niri", "msg", "action", "load-config-file"], check=False, env=command_env
         )
-        reloaded.append(daemon)
+        reloaded.append("niri")
+        for daemon in NIRI_DAEMONS:
+            if _restart_daemon(runner, daemon, command_env):
+                reloaded.append(daemon)
+
+    desktop = (environ.get(XDG_CURRENT_DESKTOP_ENV) or "").lower()
+    if "kde" in desktop or environ.get(KDE_FULL_SESSION_ENV):
+        runner.run(
+            ["qdbus6", "org.kde.KWin", "/KWin", "reconfigure"], check=False, env=command_env
+        )
+        reloaded.append("kde")
+    elif "gnome" in desktop:
+        reloaded.append("gnome")
 
     return reloaded

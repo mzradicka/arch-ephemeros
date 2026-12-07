@@ -696,6 +696,164 @@ class ReloadDesktopTests(DotfileTestCase):
         self.assertEqual(len(runner.history), 1 + 3 * len(DESKTOP_DAEMONS))
 
 
+VARIANT_PRESET_YAML = """name: aurorae
+dot_packages:
+  - git
+shell_variants:
+  lucid:
+    session: hyprland
+    dot_packages: [hypr, waybar]
+  caelestia:
+    session: hyprland
+    dot_packages: [hypr, caelestia]
+  niri:
+    session: niri
+    dot_packages: [niri]
+"""
+
+
+class VariantApplyTests(DotfileTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.preset = self.presets / "aurorae"
+        for rel, text in {
+            "hypr/.config/hypr/hyprland.conf": "bind SUPER,RETURN\n",
+            "waybar/.config/waybar/config.jsonc": "{}\n",
+            "caelestia/.config/caelestia-dots/settings.conf": "wallpaper = north.png\n",
+            "niri/.config/niri/config.kdl": "log-path {}\n",
+            "git/.gitconfig": "[user]\n",
+        }.items():
+            write_file(self.preset / "dots" / rel, text)
+        write_file(self.preset / "preset.yaml", VARIANT_PRESET_YAML)
+
+    def test_variant_links_only_its_own_packages(self) -> None:
+        result = self.apply(self.preset, variant="lucid")
+
+        self.assertEqual(result.variant, "lucid")
+        self.assertEqual(
+            set(result.linked),
+            {
+                self.home / ".config/hypr/hyprland.conf",
+                self.home / ".config/waybar/config.jsonc",
+            },
+        )
+        self.assertFalse((self.home / ".config/caelestia-dots").exists())
+        self.assertFalse((self.home / ".gitconfig").exists())
+        self.assertEqual(self.read_state()["active_variant"], "lucid")
+
+    def test_switching_variant_removes_the_previous_links(self) -> None:
+        self.apply(self.preset, variant="lucid")
+
+        result = self.apply(self.preset, variant="caelestia")
+
+        self.assertEqual(result.variant, "caelestia")
+        self.assertEqual(result.removed, [self.home / ".config/waybar/config.jsonc"])
+        self.assertTrue((self.home / ".config/hypr/hyprland.conf").is_symlink())
+        self.assertTrue(
+            (self.home / ".config/caelestia-dots/settings.conf").is_symlink()
+        )
+        self.assertEqual(self.read_state()["active_variant"], "caelestia")
+
+    def test_niri_variant_links_the_niri_package(self) -> None:
+        result = self.apply(self.preset, variant="niri")
+
+        self.assertEqual(result.variant, "niri")
+        self.assertEqual(result.linked, [self.home / ".config/niri/config.kdl"])
+        self.assertEqual(self.read_state()["active_variant"], "niri")
+
+    def test_unknown_variant_raises_before_touching_anything(self) -> None:
+        with self.assertRaises(EphemerosError) as ctx:
+            self.apply(self.preset, variant="ghost")
+
+        self.assertEqual(ctx.exception.code, "SHELL_VARIANT_NOT_FOUND")
+        self.assertIn("shell variant 'ghost' not found in preset aurorae", str(ctx.exception))
+        self.assertFalse((self.home / ".config").exists())
+        self.assertFalse((self.state / ACTIVE_DOTS_FILENAME).exists())
+
+    def test_explicit_packages_override_the_variant_selection(self) -> None:
+        result = self.apply(self.preset, variant="lucid", packages=["git"])
+
+        self.assertEqual(result.variant, "lucid")
+        self.assertEqual(result.linked, [self.home / ".gitconfig"])
+        self.assertEqual(self.read_state()["active_variant"], "lucid")
+
+    def test_without_variant_the_preset_dot_packages_win(self) -> None:
+        result = self.apply(self.preset)
+
+        self.assertEqual(result.variant, "")
+        self.assertEqual(result.linked, [self.home / ".gitconfig"])
+        self.assertEqual(self.read_state()["active_variant"], "")
+
+    def test_diff_and_reset_track_the_active_variant(self) -> None:
+        self.apply(self.preset, variant="lucid")
+        self.assertEqual(diff_dots(self.home, self.state).active_variant, "lucid")
+
+        reset_dots(self.home, self.state, reload_hyprland=False)
+
+        self.assertEqual(self.read_state()["active_variant"], "")
+        self.assertIsNone(diff_dots(self.home, self.state).active_variant)
+
+
+class ReloadDesktopEnvironmentTests(DotfileTestCase):
+    def test_niri_socket_reloads_config_and_restarts_running_daemons(self) -> None:
+        runner = FakeRunner(running=["waybar", "swaync", "hyprpaper"])
+
+        reloaded = reload_desktop(runner, env={"NIRI_SOCKET": "/run/user/1000/niri.sock.1"})
+
+        self.assertEqual(reloaded, ["niri", "waybar", "swaync"])
+        self.assertEqual(
+            runner.commands_named("niri"),
+            [("niri", "msg", "action", "load-config-file")],
+        )
+        self.assertEqual(runner.commands_named("hyprctl"), [])
+        self.assertEqual(
+            runner.commands_named("pkill"),
+            [("pkill", "-x", "waybar"), ("pkill", "-x", "swaync")],
+        )
+        self.assertEqual(
+            runner.commands_named("sh"),
+            [
+                ("sh", "-c", "nohup waybar >/dev/null 2>&1 &"),
+                ("sh", "-c", "nohup swaync >/dev/null 2>&1 &"),
+            ],
+        )
+
+    def test_kde_desktop_reconfigures_kwin(self) -> None:
+        runner = FakeRunner()
+
+        reloaded = reload_desktop(runner, env={"XDG_CURRENT_DESKTOP": "KDE"})
+
+        self.assertEqual(reloaded, ["kde"])
+        self.assertEqual(
+            runner.history,
+            [("qdbus6", "org.kde.KWin", "/KWin", "reconfigure")],
+        )
+
+    def test_kde_full_session_also_triggers_kwin_reload(self) -> None:
+        runner = FakeRunner()
+
+        reloaded = reload_desktop(runner, env={"KDE_FULL_SESSION": "true"})
+
+        self.assertEqual(reloaded, ["kde"])
+        self.assertEqual(len(runner.commands_named("qdbus6")), 1)
+
+    def test_gnome_desktop_appends_without_running_commands(self) -> None:
+        runner = FakeRunner(running=list(dotfiles.NIRI_DAEMONS))
+
+        reloaded = reload_desktop(runner, env={"XDG_CURRENT_DESKTOP": "ubuntu:GNOME"})
+
+        self.assertEqual(reloaded, ["gnome"])
+        self.assertEqual(runner.history, [])
+
+    def test_nothing_set_returns_empty_with_zero_commands(self) -> None:
+        runner = FakeRunner(running=["waybar", "mako"])
+
+        reloaded = reload_desktop(runner, env={})
+
+        self.assertEqual(reloaded, [])
+        self.assertEqual(runner.history, [])
+
+
 class ErrorContractTests(DotfileTestCase):
     def test_conflict_error_defaults(self) -> None:
         conflict = DotfileConflict(self.home, "directory")
