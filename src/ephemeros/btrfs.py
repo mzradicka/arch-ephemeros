@@ -758,6 +758,18 @@ def prepare_persist_dirs(
             uid, gid = _resolve_owner(binding.owner)
             if uid != -1 or gid != -1:
                 os.chown(src, uid, gid)
+                if dst.exists():
+                    os.chown(dst, uid, gid)
+                # Ensure intermediate dirs under /home/<user> (e.g. ~/.config)
+                # created as root by mkdir(parents=True) remain user-writable.
+                user = binding.owner.partition(":")[0]
+                home_root = Path("/home") / user
+                if user and user != "root" and dst.is_relative_to(home_root):
+                    cur = dst.parent
+                    while cur != home_root and cur != cur.parent:
+                        if cur.exists():
+                            os.chown(cur, uid, gid)
+                        cur = cur.parent
 
         created.append(src)
     return created

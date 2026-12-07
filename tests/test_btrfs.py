@@ -606,6 +606,46 @@ class PreparePersistTests(unittest.TestCase):
         self.assertTrue(target.is_dir())
         self.assertEqual(stat.S_IMODE((self.persist / "user/fresh").stat().st_mode), 0o755)
 
+    def test_root_chowns_home_intermediate_parents(self) -> None:
+        from unittest import mock
+
+        target = Path("/home/arch/.config/gh")
+        binding = PersistBinding(
+            name="gh-auth",
+            persist_rel="system/gh",
+            target_path=target,
+            mode="0700",
+            owner="arch:arch",
+        )
+        chowned: list[tuple[Path, int, int]] = []
+        orig_mkdir = Path.mkdir
+        orig_exists = Path.exists
+
+        def fake_mkdir(path_self: Path, *args: object, **kwargs: object) -> None:
+            if str(path_self).startswith("/home/arch"):
+                return None
+            return orig_mkdir(path_self, *args, **kwargs)  # type: ignore[arg-type]
+
+        def fake_exists(path_self: Path) -> bool:
+            if str(path_self).startswith("/home/arch"):
+                return True
+            return orig_exists(path_self)
+
+        with (
+            mock.patch("os.geteuid", return_value=0),
+            mock.patch("ephemeros.btrfs._resolve_owner", return_value=(1000, 1000)),
+            mock.patch("os.chown", side_effect=lambda p, u, g: chowned.append((Path(p), u, g))),
+            mock.patch.object(Path, "mkdir", fake_mkdir),
+            mock.patch.object(Path, "exists", fake_exists),
+        ):
+            prepare_persist_dirs(self.persist, [binding], runner=None)
+
+        chown_paths = {p for p, _u, _g in chowned}
+        self.assertIn(self.persist / "system/gh", chown_paths)
+        self.assertIn(Path("/home/arch/.config/gh"), chown_paths)
+        self.assertIn(Path("/home/arch/.config"), chown_paths)
+        self.assertNotIn(Path("/home/arch"), chown_paths)
+
 
 # --------------------------------------------------------------------------
 # generate_systemd_mount_units
