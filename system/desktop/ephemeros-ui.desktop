@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Arch Ephemeros Control Center
+GenericName=System Control Center
+Comment=Manage ephemeral Arch workstations: resets, presets, persistence and GitHub blueprints
+Exec=/usr/local/bin/ephemeros-ui
+Icon=utilities-system-monitor
+Terminal=false
+Categories=System;Settings;
+Keywords=arch;ephemeros;btrfs;dotfiles;presets;reset;
+StartupNotify=false
+X-Unity-Settings-Panel=ephemeros
