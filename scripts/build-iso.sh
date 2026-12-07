@@ -146,7 +146,7 @@ build_iso() {
 
   [[ $OUT_DIR == /* ]] || OUT_DIR="$REPO_ROOT/$OUT_DIR"
   [[ $WORK_DIR == /* ]] || WORK_DIR="$REPO_ROOT/$WORK_DIR"
-  mkdir -p "$OUT_DIR"
+  mkdir -p "$OUT_DIR" "$WORK_DIR"
 
   local staging="$OUT_DIR/.profile-staging"
   rm -rf "$staging"
