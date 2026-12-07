@@ -11,7 +11,7 @@ from .runner import (
     SubprocessRunner,
 )
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 __title__ = "arch-ephemeros"
 __license__ = "MIT"
 __author__ = "arch-ephemeros contributors"

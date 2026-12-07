@@ -30,9 +30,14 @@ __all__ = [
     "DEFAULT_BLUEPRINT_DIR",
     "DEFAULT_LOCAL_ACCOUNT_PATH",
     "FALLBACK_LOCAL_ACCOUNT_PATH",
+    "BOOTLOADERS",
+    "GRUB_THEME_MODES",
+    "TUTORIAL_DISABLED_STATE",
     "ConfigValidationError",
     "CredentialLeakError",
     "PackageSet",
+    "ShellVariant",
+    "UpstreamInstaller",
     "BaseConfig",
     "PresetConfig",
     "ProjectEntry",
@@ -40,6 +45,9 @@ __all__ = [
     "AccountConfig",
     "atomic_write_text",
     "validate_preset_name",
+    "tutorial_state_path",
+    "is_tutorial_disabled",
+    "set_tutorial_disabled",
     "load_base_config",
     "save_base_config",
     "load_preset_config",
@@ -58,7 +66,9 @@ DEFAULT_BLUEPRINT_DIR = Path("/persist/blueprint")
 DEFAULT_LOCAL_ACCOUNT_PATH = Path("/persist/.state/account.yaml")
 FALLBACK_LOCAL_ACCOUNT_PATH = Path("~/.config/ephemeros/local/account.yaml")
 
-BOOTLOADERS = ("systemd-boot", "limine")
+BOOTLOADERS = ("systemd-boot", "limine", "grub")
+GRUB_THEME_MODES = ("preset-sync", "unified")
+TUTORIAL_DISABLED_STATE = "tutorial_disabled"
 AUTH_MODES = ("gh-cli", "ssh")
 
 
@@ -169,6 +179,35 @@ def atomic_write_text(path: Path, content: str, *, mode: int | None = None) -> N
         raise
 
 
+def tutorial_state_path(persist_dir: Path = DEFAULT_PERSIST_MOUNT) -> Path:
+    """Path of the marker that records whether the tutorial is disabled."""
+
+    return Path(persist_dir) / ".state" / TUTORIAL_DISABLED_STATE
+
+
+def is_tutorial_disabled(persist_dir: Path = DEFAULT_PERSIST_MOUNT) -> bool:
+    """Return True only when the state file exists and contains ``1``."""
+
+    try:
+        return tutorial_state_path(persist_dir).read_text(encoding="utf-8").strip() == "1"
+    except (OSError, UnicodeDecodeError):
+        return False
+
+
+def set_tutorial_disabled(disabled: bool, persist_dir: Path = DEFAULT_PERSIST_MOUNT) -> Path:
+    """Atomically persist (or clear) the tutorial-disabled marker."""
+
+    path = tutorial_state_path(persist_dir)
+    if disabled:
+        atomic_write_text(path, "1\n")
+    else:
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
+    return path
+
+
 def _read_yaml(path: Path) -> Mapping[str, Any]:
     target = Path(path)
     try:
@@ -224,6 +263,89 @@ class PackageSet:
 
 
 # --------------------------------------------------------------------------
+# shell variants / upstream installers
+# --------------------------------------------------------------------------
+
+
+@dataclass
+class ShellVariant:
+    """One shell flavour available to a session (e.g. zsh, fish)."""
+
+    session: str = ""
+    dot_packages: list[str] = field(default_factory=list)
+    upstream_installer: str = ""
+    description: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "session": self.session,
+            "dot_packages": list(self.dot_packages),
+            "upstream_installer": self.upstream_installer,
+            "description": self.description,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Any) -> "ShellVariant":
+        if isinstance(data, (list, tuple)):
+            return cls(dot_packages=_string_list(data, what="shell variant dot_packages"))
+        if isinstance(data, Mapping):
+            return cls(
+                session=_string(data, "session", ""),
+                dot_packages=_string_list(
+                    data.get("dot_packages"), what="shell variant dot_packages"
+                ),
+                upstream_installer=_string(data, "upstream_installer", ""),
+                description=_string(data, "description", ""),
+            )
+        raise ConfigValidationError(
+            "shell variant must be a mapping or a list of strings, "
+            f"got {type(data).__name__}"
+        )
+
+
+@dataclass
+class UpstreamInstaller:
+    """An installer fetched from upstream (e.g. oh-my-zsh, starship)."""
+
+    name: str
+    repo: str = ""
+    url: str = ""
+    command: list[str] = field(default_factory=list)
+    shell_variant: str = ""
+    description: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "repo": self.repo,
+            "url": self.url,
+            "command": list(self.command),
+            "shell_variant": self.shell_variant,
+            "description": self.description,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Any) -> "UpstreamInstaller":
+        if isinstance(data, str):
+            if not data.strip():
+                raise ConfigValidationError("upstream installer name must not be empty")
+            return cls(name=data)
+        if isinstance(data, Mapping):
+            return cls(
+                name=_required_string(data, "name", what="upstream installer"),
+                repo=_string(data, "repo", ""),
+                url=_string(data, "url", ""),
+                command=_string_list(data.get("command"), what="upstream installer command"),
+                shell_variant=_string(data, "shell_variant", ""),
+                description=_string(data, "description", ""),
+            )
+        raise ConfigValidationError(
+            "upstream installer must be a mapping or a non-empty string, "
+            f"got {type(data).__name__}"
+        )
+
+
+# --------------------------------------------------------------------------
 # base.yaml
 # --------------------------------------------------------------------------
 
@@ -235,7 +357,9 @@ class BaseConfig:
     version: int = 1
     username: str = "arch"
     hostname: str = "ephemeros"
-    bootloader: Literal["systemd-boot", "limine"] = "systemd-boot"
+    bootloader: Literal["systemd-boot", "limine", "grub"] = "systemd-boot"
+    grub_theme_mode: Literal["preset-sync", "unified"] = "preset-sync"
+    sddm_theme: str = "astronaut"
     auto_reset: bool = False
     packages: PackageSet = field(default_factory=PackageSet)
     protected_packages: list[str] = field(default_factory=list)
@@ -248,6 +372,8 @@ class BaseConfig:
             "username": self.username,
             "hostname": self.hostname,
             "bootloader": self.bootloader,
+            "grub_theme_mode": self.grub_theme_mode,
+            "sddm_theme": self.sddm_theme,
             "auto_reset": self.auto_reset,
             "packages": self.packages.to_dict(),
             "protected_packages": list(self.protected_packages),
@@ -263,12 +389,20 @@ class BaseConfig:
             raise ConfigValidationError(
                 f"invalid bootloader {bootloader!r}, expected one of {BOOTLOADERS}"
             )
+        grub_theme_mode = _string(source, "grub_theme_mode", "preset-sync")
+        if grub_theme_mode not in GRUB_THEME_MODES:
+            raise ConfigValidationError(
+                f"invalid grub_theme_mode {grub_theme_mode!r}, "
+                f"expected one of {GRUB_THEME_MODES}"
+            )
         packages_raw = source.get("packages") or {}
         return cls(
             version=_version(source),
             username=_string(source, "username", "arch") or "arch",
             hostname=_string(source, "hostname", "ephemeros") or "ephemeros",
             bootloader=bootloader,  # type: ignore[arg-type]
+            grub_theme_mode=grub_theme_mode,  # type: ignore[arg-type]
+            sddm_theme=_string(source, "sddm_theme", "astronaut") or "astronaut",
             auto_reset=_boolean(source, "auto_reset", False),
             packages=PackageSet.from_dict(packages_raw),
             protected_packages=_string_list(
@@ -294,6 +428,10 @@ class PresetConfig:
     packages: PackageSet = field(default_factory=PackageSet)
     dot_packages: list[str] = field(default_factory=list)
     services: list[str] = field(default_factory=list)
+    default_session: str = ""
+    sessions: list[str] = field(default_factory=list)
+    shell_variants: dict[str, ShellVariant] = field(default_factory=dict)
+    upstream_installers: list[UpstreamInstaller] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -302,17 +440,47 @@ class PresetConfig:
             "packages": self.packages.to_dict(),
             "dot_packages": list(self.dot_packages),
             "services": list(self.services),
+            "default_session": self.default_session,
+            "sessions": list(self.sessions),
+            "shell_variants": {
+                key: variant.to_dict() for key, variant in self.shell_variants.items()
+            },
+            "upstream_installers": [
+                installer.to_dict() for installer in self.upstream_installers
+            ],
         }
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "PresetConfig":
         source = _require_mapping(data, what="preset config")
+
+        variants_raw = _require_mapping(
+            source.get("shell_variants") or {}, what="shell_variants"
+        )
+        shell_variants: dict[str, ShellVariant] = {}
+        for key, value in variants_raw.items():
+            if not isinstance(key, str):
+                raise ConfigValidationError("shell_variants keys must be strings")
+            shell_variants[key] = ShellVariant.from_dict(value)
+
+        installers_raw = source.get("upstream_installers") or []
+        if isinstance(installers_raw, (str, bytes)) or not isinstance(
+            installers_raw, (list, tuple)
+        ):
+            raise ConfigValidationError("'upstream_installers' must be a list")
+
         return cls(
             name=_required_string(source, "name", what="preset config"),
             description=_string(source, "description", ""),
             packages=PackageSet.from_dict(source.get("packages") or {}),
             dot_packages=_string_list(source.get("dot_packages"), what="dot_packages"),
             services=_string_list(source.get("services"), what="services"),
+            default_session=_string(source, "default_session", ""),
+            sessions=_string_list(source.get("sessions"), what="sessions"),
+            shell_variants=shell_variants,
+            upstream_installers=[
+                UpstreamInstaller.from_dict(item) for item in installers_raw
+            ],
         )
 
 

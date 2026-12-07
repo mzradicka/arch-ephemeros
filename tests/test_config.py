@@ -9,9 +9,12 @@ import unittest
 from pathlib import Path
 
 from ephemeros.config import (
+    BOOTLOADERS,
     DEFAULT_LOCAL_ACCOUNT_PATH,
     FALLBACK_LOCAL_ACCOUNT_PATH,
+    GRUB_THEME_MODES,
     PRESET_NAME_RE,
+    TUTORIAL_DISABLED_STATE,
     AccountConfig,
     BaseConfig,
     ConfigValidationError,
@@ -20,6 +23,9 @@ from ephemeros.config import (
     PresetConfig,
     ProjectEntry,
     ProjectsConfig,
+    ShellVariant,
+    UpstreamInstaller,
+    is_tutorial_disabled,
     load_account_config,
     load_base_config,
     load_preset_config,
@@ -29,6 +35,8 @@ from ephemeros.config import (
     save_base_config,
     save_preset_config,
     save_projects_config,
+    set_tutorial_disabled,
+    tutorial_state_path,
     validate_preset_name,
 )
 from ephemeros.runner import (
@@ -133,7 +141,26 @@ class BaseConfigTests(ConfigTestCase):
 
     def test_invalid_bootloader(self) -> None:
         with self.assertRaises(ConfigValidationError):
-            BaseConfig.from_dict({"bootloader": "grub"})
+            BaseConfig.from_dict({"bootloader": "refind"})
+
+    def test_grub_bootloader(self) -> None:
+        self.assertIn("grub", BOOTLOADERS)
+        cfg = BaseConfig.from_dict({"bootloader": "grub"})
+        self.assertEqual(cfg.bootloader, "grub")
+        self.assertEqual(BaseConfig.from_dict(cfg.to_dict()).bootloader, "grub")
+
+    def test_grub_theme_mode(self) -> None:
+        self.assertEqual(BaseConfig().grub_theme_mode, "preset-sync")
+        for mode in GRUB_THEME_MODES:
+            self.assertEqual(BaseConfig.from_dict({"grub_theme_mode": mode}).grub_theme_mode, mode)
+        with self.assertRaises(ConfigValidationError):
+            BaseConfig.from_dict({"grub_theme_mode": "breeze"})
+
+    def test_sddm_theme(self) -> None:
+        self.assertEqual(BaseConfig().sddm_theme, "astronaut")
+        cfg = BaseConfig.from_dict({"sddm_theme": "sugar-candy"})
+        self.assertEqual(cfg.sddm_theme, "sugar-candy")
+        self.assertEqual(BaseConfig.from_dict(cfg.to_dict()), cfg)
 
     def test_bad_packages_shape(self) -> None:
         with self.assertRaises(ConfigValidationError):
@@ -166,6 +193,170 @@ class PresetConfigTests(ConfigTestCase):
         cfg = PresetConfig(name="UPPER")
         with self.assertRaises(ConfigValidationError):
             save_preset_config(self.tmp / "presets" / "UPPER", cfg)
+
+    def test_round_trip_with_variants_and_installers(self) -> None:
+        cfg = PresetConfig(
+            name="zsh-workstation",
+            description="zsh sessions with upstream tooling",
+            packages=PackageSet(pacman=["zsh"]),
+            dot_packages=["zsh"],
+            services=["NetworkManager"],
+            default_session="zsh",
+            sessions=["zsh", "fish"],
+            shell_variants={
+                "zsh": ShellVariant(
+                    session="zsh",
+                    dot_packages=["zsh", "p10k"],
+                    upstream_installer="oh-my-zsh",
+                    description="oh-my-zsh powered shell",
+                ),
+                "fish": ShellVariant(session="fish"),
+            },
+            upstream_installers=[
+                UpstreamInstaller(
+                    name="oh-my-zsh",
+                    repo="ohmyzsh/ohmyzsh",
+                    url="https://github.com/ohmyzsh/ohmyzsh",
+                    command=["sh", "-c", "install.sh"],
+                    shell_variant="zsh",
+                    description="frameworks for zsh",
+                ),
+                UpstreamInstaller(name="starship"),
+            ],
+        )
+        preset_dir = self.tmp / "presets" / cfg.name
+        save_preset_config(preset_dir, cfg)
+        self.assertEqual(load_preset_config(preset_dir), cfg)
+        self.assertEqual(PresetConfig.from_dict(cfg.to_dict()), cfg)
+
+    def test_legacy_preset_without_new_keys_loads(self) -> None:
+        preset_dir = self.tmp / "presets" / "legacy"
+        preset_dir.mkdir(parents=True)
+        (preset_dir / "preset.yaml").write_text(
+            "name: legacy\n"
+            "description: pre-0.2 preset\n"
+            "packages:\n"
+            "  pacman:\n"
+            "    - git\n"
+            "dot_packages:\n"
+            "  - hyprland\n"
+            "services:\n"
+            "  - NetworkManager\n",
+            encoding="utf-8",
+        )
+        cfg = load_preset_config(preset_dir)
+        self.assertEqual(cfg.name, "legacy")
+        self.assertEqual(cfg.dot_packages, ["hyprland"])
+        self.assertEqual(cfg.default_session, "")
+        self.assertEqual(cfg.sessions, [])
+        self.assertEqual(cfg.shell_variants, {})
+        self.assertEqual(cfg.upstream_installers, [])
+
+
+class ShellVariantTests(unittest.TestCase):
+    def test_from_mapping(self) -> None:
+        variant = ShellVariant.from_dict(
+            {
+                "session": "zsh",
+                "dot_packages": ["zsh", "p10k"],
+                "upstream_installer": "oh-my-zsh",
+                "description": "zsh shell",
+            }
+        )
+        self.assertEqual(
+            variant,
+            ShellVariant(
+                session="zsh",
+                dot_packages=["zsh", "p10k"],
+                upstream_installer="oh-my-zsh",
+                description="zsh shell",
+            ),
+        )
+        self.assertEqual(ShellVariant.from_dict(variant.to_dict()), variant)
+
+    def test_list_shorthand(self) -> None:
+        variant = ShellVariant.from_dict(["zsh", "p10k"])
+        self.assertEqual(variant, ShellVariant(dot_packages=["zsh", "p10k"]))
+        self.assertEqual(variant.session, "")
+
+    def test_rejects_invalid_type(self) -> None:
+        for bad in ("zsh", 5, None):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ConfigValidationError):
+                    ShellVariant.from_dict(bad)
+
+    def test_rejects_non_string_list_items(self) -> None:
+        with self.assertRaises(ConfigValidationError):
+            ShellVariant.from_dict(["zsh", 1])
+
+
+class UpstreamInstallerTests(unittest.TestCase):
+    def test_from_mapping(self) -> None:
+        installer = UpstreamInstaller.from_dict(
+            {
+                "name": "oh-my-zsh",
+                "repo": "ohmyzsh/ohmyzsh",
+                "url": "https://github.com/ohmyzsh/ohmyzsh",
+                "command": ["sh", "-c", "install.sh"],
+                "shell_variant": "zsh",
+                "description": "zsh framework",
+            }
+        )
+        self.assertEqual(installer.name, "oh-my-zsh")
+        self.assertEqual(installer.command, ["sh", "-c", "install.sh"])
+        self.assertEqual(UpstreamInstaller.from_dict(installer.to_dict()), installer)
+
+    def test_string_shorthand(self) -> None:
+        installer = UpstreamInstaller.from_dict("starship")
+        self.assertEqual(installer, UpstreamInstaller(name="starship"))
+
+    def test_rejects_empty_name(self) -> None:
+        for bad in ("", "   "):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ConfigValidationError):
+                    UpstreamInstaller.from_dict(bad)
+        with self.assertRaises(ConfigValidationError):
+            UpstreamInstaller.from_dict({"repo": "ohmyzsh/ohmyzsh"})
+
+    def test_rejects_invalid_type(self) -> None:
+        with self.assertRaises(ConfigValidationError):
+            UpstreamInstaller.from_dict(5)
+
+
+class TutorialStateTests(ConfigTestCase):
+    def test_state_path(self) -> None:
+        self.assertEqual(
+            tutorial_state_path(self.tmp),
+            self.tmp / ".state" / TUTORIAL_DISABLED_STATE,
+        )
+
+    def test_disabled_when_marker_is_one(self) -> None:
+        path = set_tutorial_disabled(True, self.tmp)
+        self.assertTrue(path.is_file())
+        self.assertEqual(path.read_text(encoding="utf-8"), "1\n")
+        self.assertTrue(is_tutorial_disabled(self.tmp))
+
+    def test_not_disabled_without_marker(self) -> None:
+        self.assertFalse(is_tutorial_disabled(self.tmp / "missing"))
+
+    def test_not_disabled_for_other_content(self) -> None:
+        path = tutorial_state_path(self.tmp)
+        path.parent.mkdir(parents=True)
+        path.write_text("0\n", encoding="utf-8")
+        self.assertFalse(is_tutorial_disabled(self.tmp))
+
+    def test_clear_removes_marker(self) -> None:
+        self.assertTrue(set_tutorial_disabled(True, self.tmp).is_file())
+        path = set_tutorial_disabled(False, self.tmp)
+        self.assertFalse(path.exists())
+        self.assertFalse(is_tutorial_disabled(self.tmp))
+        self.assertFalse(set_tutorial_disabled(False, self.tmp).exists())
+
+    def test_unreadable_marker_is_not_disabled(self) -> None:
+        path = tutorial_state_path(self.tmp)
+        path.parent.mkdir(parents=True)
+        path.mkdir()
+        self.assertFalse(is_tutorial_disabled(self.tmp))
 
 
 class ValidatePresetNameTests(unittest.TestCase):
