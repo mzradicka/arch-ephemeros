@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Arch Ephemeros Tutorial
+GenericName=Onboarding tutorial
+Comment=Interactive introduction to ephemeral Arch workstations
+Exec=/usr/local/bin/ephemeros-ui --tutorial-autostart
+Icon=help-browser
+Terminal=false
+Categories=System;
+StartupNotify=false
+X-GNOME-Autostart-enabled=true
