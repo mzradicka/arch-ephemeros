@@ -936,6 +936,252 @@ class CliTestCase(unittest.TestCase):
         self.assertIn("--root-uuid", text)
         self.assertIn("--json", text)
 
+    def test_bootloader_sync_grub_type(self) -> None:
+        grub_etc = self.tmp / "grub-d"
+        data = self.data(
+            "bootloader", "sync", "--type", "grub", "--root-uuid", "u-9",
+            "--grub-etc-dir", str(grub_etc),
+        )
+        self.assertEqual(data["bootloader"], "grub")
+        cfg = self.boot / "grub" / "ephemeros.cfg"
+        script = grub_etc / "42_ephemeros"
+        self.assertEqual([Path(entry) for entry in data["entries"]], [cfg, script])
+        body = cfg.read_text()
+        self.assertIn('menuentry "Arch Ephemeros (live, ephemeral)"', body)
+        self.assertIn('menuentry "Arch Ephemeros (reset to preset dev-work)"', body)
+        self.assertIn("root=UUID=u-9", body)
+        self.assertTrue(script.is_file())
+        self.assertTrue(self.runner.ran(f"grub-mkconfig -o {self.boot / 'grub' / 'grub.cfg'}"))
+
+        self.runner.history.clear()
+        self.data("bootloader", "sync", "--type", "grub", "--root-uuid", "u-9", "--no-mkconfig")
+        self.assertFalse(self.runner.ran(f"grub-mkconfig -o {self.boot / 'grub' / 'grub.cfg'}"))
+
+        payload = self.envelope("bootloader", "sync", "--type", "zym", "--root-uuid", "u", expect=2)
+        self.assertEqual(payload["code"], "INVALID_ARGUMENTS")
+        self.assertEqual(payload["command"], "bootloader sync")
+
+    def test_bootloader_theme_unified_and_preset_sync(self) -> None:
+        data = self.data("bootloader", "theme", "--mode", "unified")
+        theme_txt = self.boot / "grub" / "themes" / "ephemeros" / "theme.txt"
+        self.assertEqual(data["mode"], "unified")
+        self.assertEqual(data["theme_name"], "unified")
+        self.assertEqual(Path(data["theme_txt"]), theme_txt)
+        self.assertIn("#16121f", theme_txt.read_text())
+        self.assertTrue(Path(data["cfg"]).is_file())
+        self.assertIsNone(data["grub_default"])
+        self.assertEqual((self.persist / ".state" / "grub_theme_mode").read_text().strip(), "unified")
+        self.assertEqual((self.persist / ".state" / "grub_theme_name").read_text().strip(), "unified")
+        self.assertTrue(self.runner.ran(f"grub-mkconfig -o {self.boot / 'grub' / 'grub.cfg'}"))
+
+        grub_default = self.write(
+            self.tmp / "etc-default-grub", 'GRUB_THEME="/old/theme.txt"\nGRUB_TIMEOUT=5\n'
+        )
+        self.runner.history.clear()
+        data = self.data(
+            "bootloader", "theme", "--mode", "preset-sync", "--preset", "plain-hyprland",
+            "--grub-default", str(grub_default), "--no-mkconfig",
+        )
+        self.assertEqual(data["mode"], "preset-sync")
+        self.assertEqual(data["theme_name"], "plain-hyprland")
+        self.assertIsNone(data["mkconfig"])
+        self.assertEqual(Path(data["grub_default"]), grub_default)
+        lines = grub_default.read_text().splitlines()
+        self.assertIn(f'GRUB_THEME="{theme_txt}"', lines)
+        self.assertIn("GRUB_TIMEOUT=5", lines)
+        self.assertFalse(any(command.startswith("grub-mkconfig") for command in self.runner.commands()))
+        self.assertEqual(
+            (self.persist / ".state" / "grub_theme_mode").read_text().strip(), "preset-sync"
+        )
+        self.assertEqual(
+            (self.persist / ".state" / "grub_theme_name").read_text().strip(), "plain-hyprland"
+        )
+
+        payload = self.envelope("bootloader", "theme", "--mode", "bogus", expect=2)
+        self.assertEqual(payload["code"], "INVALID_ARGUMENTS")
+        payload = self.envelope("bootloader", "theme", "--mode", "preset-sync", "--theme", "nope", expect=1)
+        self.assertEqual(payload["code"], "INVALID_THEME")
+        self.assertEqual(payload["command"], "bootloader theme")
+
+    def test_sddm_list_status_install_and_switch(self) -> None:
+        themes_dir = self.tmp / "sddm-themes"
+        conf_dir = self.tmp / "sddm-conf"
+        fonts_dir = self.tmp / "sddm-fonts"
+        common = ["--themes-dir", str(themes_dir), "--conf-dir", str(conf_dir)]
+
+        listing = self.data("sddm", "list", *common)
+        self.assertEqual([theme["name"] for theme in listing["themes"]], ["astronaut", "qylock", "silent"])
+        self.assertTrue(all(not theme["installed"] for theme in listing["themes"]))
+
+        status = self.data("sddm", "status", *common)
+        self.assertIsNone(status["current"])
+        self.assertEqual(Path(status["conf_path"]), conf_dir / "10-ephemeros.conf")
+        self.assertEqual(Path(status["themes_dir"]), themes_dir)
+
+        installed = self.data(
+            "sddm", "install", "astronaut", "--offline",
+            "--themes-dir", str(themes_dir), "--fonts-dir", str(fonts_dir),
+        )
+        target = themes_dir / "sddm-astronaut-theme"
+        self.assertEqual(Path(installed["path"]), target)
+        self.assertTrue(installed["offline"])
+        self.assertIn("ephemeros offline placeholder", (target / "theme.conf").read_text())
+        self.assertIn("Rectangle", (target / "Main.qml").read_text())
+        self.assertFalse(any(command.startswith("git clone") for command in self.runner.commands()))
+
+        self.data("sddm", "install", "qylock", "--themes-dir", str(themes_dir), "--fonts-dir", str(fonts_dir))
+        self.assertTrue(
+            any(
+                command.startswith(f"git clone --depth 1 https://github.com/Darkkal44/qylock.git")
+                for command in self.runner.commands()
+            )
+        )
+
+        payload = self.envelope("sddm", "switch", "silent", *common, expect=1)
+        self.assertEqual(payload["code"], "THEME_NOT_INSTALLED")
+        self.assertEqual(payload["command"], "sddm switch")
+
+        payload = self.envelope("sddm", "switch", "nope", *common, expect=2)
+        self.assertEqual(payload["code"], "INVALID_ARGUMENTS")
+
+        switched = self.data("sddm", "switch", "astronaut", *common)
+        conf = conf_dir / "10-ephemeros.conf"
+        self.assertEqual(Path(switched["conf_path"]), conf)
+        self.assertIn("Current=sddm-astronaut-theme", conf.read_text())
+        self.assertEqual(Path(switched["state_path"]), self.persist / ".state" / "sddm_theme")
+        self.assertEqual((self.persist / ".state" / "sddm_theme").read_text().strip(), "astronaut")
+
+        status = self.data("sddm", "status", *common)
+        self.assertEqual(status["current"], "sddm-astronaut-theme")
+        astronaut = next(theme for theme in status["themes"] if theme["name"] == "astronaut")
+        self.assertTrue(astronaut["installed"])
+        self.assertTrue(astronaut["active"])
+
+        self.data("sddm", "switch", "silent", *common, "--allow-uninstalled")
+        self.assertIn("GreeterEnvironment=QML2_IMPORT_PATH", conf.read_text())
+        self.assertEqual((self.persist / ".state" / "sddm_theme").read_text().strip(), "silent")
+
+    def test_session_list_and_switch(self) -> None:
+        wayland = self.tmp / "wayland-sessions"
+        self.write(
+            wayland / "hyprland.desktop",
+            "[Desktop Entry]\nName=Hyprland\nExec=Hyprland\nDesktopNames=Hyprland;\n",
+        )
+        x11 = self.tmp / "xsessions"
+        self.write(x11 / "plasma.desktop", "[Desktop Entry]\nName=Plasma\nExec=startplasma-x11\n")
+        dirs = ["--wayland-dir", str(wayland), "--x11-dir", str(x11)]
+
+        listing = self.data("session", "list", *dirs)
+        self.assertEqual([session["id"] for session in listing["sessions"]], ["hyprland", "plasma"])
+        self.assertTrue(all(session["installed"] for session in listing["sessions"]))
+        self.assertEqual(listing["sessions"][0]["session_type"], "wayland")
+        self.assertEqual(listing["sessions"][1]["session_type"], "x11")
+
+        payload = self.envelope("session", "switch", "ghost", *dirs, expect=1)
+        self.assertEqual(payload["code"], "SESSION_NOT_FOUND")
+        self.assertEqual(payload["command"], "session switch")
+
+        sddm_state = self.tmp / "sddm-state" / "state.conf"
+        sddm_state.parent.mkdir()
+        data = self.data(
+            "session", "switch", "hyprland", "--no-dots", "--no-reload",
+            "--sddm-state", str(sddm_state), *dirs,
+        )
+        self.assertEqual(data["session"], "hyprland")
+        self.assertTrue(data["installed"])
+        self.assertTrue(data["sddm_updated"])
+        self.assertEqual(sddm_state.read_text(), "[Last]\nSession=hyprland.desktop\n")
+        self.assertEqual(Path(data["state_file"]), self.persist / ".state" / "active_session")
+        self.assertEqual((self.persist / ".state" / "active_session").read_text().strip(), "hyprland")
+        self.assertIsNone(data["preset"])
+        self.assertEqual(data["dots_linked"], [])
+
+        self.write(
+            self.blueprint / "presets" / "focus-niri" / "preset.yaml",
+            "version: 1\nname: focus-niri\npackages: {}\ndot_packages: []\n"
+            "default_session: niri\nshell_variants:\n  zsh:\n    session: niri\n"
+            "    dot_packages:\n    - niri\n",
+        )
+        self.write(
+            self.blueprint / "presets" / "focus-niri" / "dots" / "niri" / ".config" / "niri" / "config.kdl",
+            "input mod-key \"Mod\"\n",
+        )
+        data = self.data(
+            "session", "switch", "niri", "--preset", "focus-niri", "--variant", "zsh", "--no-reload",
+            "--sddm-state", str(sddm_state), *dirs,
+        )
+        self.assertEqual(data["session"], "niri")
+        self.assertFalse(data["installed"])
+        self.assertEqual(data["preset"], "focus-niri")
+        self.assertEqual(data["variant"], "zsh")
+        self.assertEqual(Path(data["dots_linked"][0]), self.home / ".config" / "niri" / "config.kdl")
+        self.assertEqual((self.persist / ".state" / "active_session").read_text().strip(), "niri")
+        sessions = self.data("session", "list", *dirs)["sessions"]
+        self.assertEqual([session["id"] for session in sessions], ["hyprland", "niri", "plasma"])
+        niri = next(session for session in sessions if session["id"] == "niri")
+        self.assertTrue(niri["active"])
+        self.assertEqual(niri["presets"], ["focus-niri"])
+
+    def test_dots_apply_with_shell_variant(self) -> None:
+        preset = self.blueprint / "presets" / "shells"
+        self.write(
+            preset / "preset.yaml",
+            "version: 1\nname: shells\npackages: {}\ndot_packages:\n- git\n"
+            "shell_variants:\n  zsh:\n    session: hyprland\n    dot_packages:\n    - zsh\n",
+        )
+        self.write(preset / "dots" / "git" / ".gitconfig", "[user]\n    name = arch\n")
+        self.write(preset / "dots" / "zsh" / ".zshrc", "eval starship init zsh\n")
+
+        payload = self.envelope("dots", "apply", "--preset", "shells", "--variant", "ghost", expect=1)
+        self.assertEqual(payload["code"], "SHELL_VARIANT_NOT_FOUND")
+        self.assertFalse((self.home / ".zshrc").exists())
+
+        data = self.data("dots", "apply", "--preset", "shells", "--variant", "zsh")
+        self.assertEqual([Path(link) for link in data["linked"]], [self.home / ".zshrc"])
+        self.assertEqual(data["variant"], "zsh")
+        self.assertEqual(data["preset"], "shells")
+
+    def test_tutorial_status_disable_and_enable(self) -> None:
+        marker = self.persist / ".state" / "tutorial_disabled"
+
+        data = self.data("tutorial", "status")
+        self.assertFalse(data["disabled"])
+        self.assertEqual(Path(data["state_path"]), marker)
+
+        payload = self.envelope("tutorial", expect=2)
+        self.assertEqual(payload["code"], "INVALID_ARGUMENTS")
+        self.assertEqual(payload["command"], "tutorial")
+
+        data = self.data("tutorial", "disable")
+        self.assertTrue(data["disabled"])
+        self.assertEqual(Path(data["state_path"]), marker)
+        self.assertEqual(marker.read_text().strip(), "1")
+        self.assertTrue(self.data("tutorial", "status")["disabled"])
+        self.assertTrue(self.data("status")["tutorial"]["disabled"])
+
+        data = self.data("tutorial", "enable")
+        self.assertFalse(data["disabled"])
+        self.assertFalse(marker.exists())
+
+    def test_status_reports_tutorial_session_and_themes(self) -> None:
+        data = self.data("status")
+        self.assertEqual(data["tutorial"], {"disabled": False})
+        self.assertIsNone(data["session"]["active"])
+        self.assertEqual(data["themes"]["grub_mode"], "preset-sync")
+        self.assertEqual(data["themes"]["sddm_theme"], "astronaut")
+        for key in ("btrfs", "dots", "account", "blueprint_path", "persist_dir", "top_mount", "dry_run"):
+            self.assertIn(key, data)
+
+        self.write(self.persist / ".state" / "tutorial_disabled", "1\n")
+        self.write(self.persist / ".state" / "active_session", "hyprland\n")
+        self.write(self.persist / ".state" / "grub_theme_mode", "unified\n")
+        self.write(self.persist / ".state" / "sddm_theme", "qylock\n")
+        data = self.data("status")
+        self.assertTrue(data["tutorial"]["disabled"])
+        self.assertEqual(data["session"]["active"], "hyprland")
+        self.assertEqual(data["themes"], {"grub_mode": "unified", "sddm_theme": "qylock"})
+        self.assertNotIn("PosixPath", json.dumps(data))
+
 
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()

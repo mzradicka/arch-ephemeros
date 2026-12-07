@@ -49,15 +49,27 @@ from .config import (
     ConfigValidationError,
     DEFAULT_BLUEPRINT_DIR,
     DEFAULT_PERSIST_MOUNT,
+    GRUB_THEME_MODES,
     ProjectsConfig,
+    is_tutorial_disabled,
     load_account_config,
     load_base_config,
     load_preset_config,
     load_projects_config,
     resolve_account_path,
+    set_tutorial_disabled,
+    tutorial_state_path,
     validate_preset_name,
 )
 from .dotfiles import apply_dots, diff_dots, reload_desktop, reset_dots
+from .sessions import list_sessions, switch_session
+from .themes import (
+    get_sddm_status,
+    install_sddm_theme,
+    list_sddm_themes,
+    set_grub_theme_mode,
+    switch_sddm_theme,
+)
 from .github_sync import (
     clone_repo,
     get_repo_status,
@@ -102,7 +114,8 @@ DEFAULT_TOP_MOUNT = Path("/mnt/ephemeros-top")
 DEFAULT_BOOT_DIR = Path("/boot")
 DEFAULT_SYSTEMD_DIR = Path("/etc/systemd/system")
 
-BOOTLOADER_TYPES = ("auto", "systemd-boot", "limine")
+BOOTLOADER_TYPES = ("auto", "systemd-boot", "limine", "grub")
+SDDM_THEME_CHOICES = ("astronaut", "qylock", "silent")
 PACKAGE_KIND_CHOICES = ("pacman", "aur", "flatpak")
 RESET_TARGETS = ("golden", "plain", "preset:<name>", "keep")
 
@@ -406,6 +419,12 @@ def cmd_status(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
             "modified_targets": dots.modified_targets,
         },
         "account": _account_summary(ctx),
+        "tutorial": {"disabled": is_tutorial_disabled(ctx.persist_dir)},
+        "session": {"active": ctx.read_state("active_session")},
+        "themes": {
+            "grub_mode": ctx.read_state("grub_theme_mode") or "preset-sync",
+            "sddm_theme": ctx.read_state("sddm_theme") or "astronaut",
+        },
         "blueprint_path": ctx.config_dir,
         "persist_dir": ctx.persist_dir,
         "top_mount": ctx.top_mount,
@@ -518,8 +537,16 @@ def cmd_bootloader_sync(ctx: Context, args: argparse.Namespace) -> dict[str, Any
     root_uuid = _resolve_root_uuid(ctx, args.root_uuid)
     presets = ctx.blueprint_presets()
     auto_reset = _auto_reset_enabled(ctx)
+    grub_etc_dir = Path(args.grub_etc_dir) if getattr(args, "grub_etc_dir", None) else None
     written = sync_bootloader_entries(
-        args.type, ctx.boot_dir, root_uuid, presets, auto_reset=auto_reset
+        args.type,
+        ctx.boot_dir,
+        root_uuid,
+        presets,
+        auto_reset=auto_reset,
+        runner=ctx.runner,
+        grub_etc_dir=grub_etc_dir,
+        run_mkconfig=not getattr(args, "no_mkconfig", False),
     )
     return {
         "bootloader": args.type,
@@ -529,6 +556,118 @@ def cmd_bootloader_sync(ctx: Context, args: argparse.Namespace) -> dict[str, Any
         "auto_reset": auto_reset,
         "entries": written,
     }
+
+
+def cmd_bootloader_theme(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
+    grub_default = Path(args.grub_default) if getattr(args, "grub_default", None) else None
+    result = set_grub_theme_mode(
+        args.mode,
+        preset=args.preset,
+        theme_name=args.theme,
+        persist_dir=ctx.persist_dir,
+        boot_dir=ctx.boot_dir,
+        grub_default_path=grub_default,
+        runner=ctx.runner,
+        run_mkconfig=not args.no_mkconfig,
+    )
+    return asdict(result)
+
+
+def _theme_dir_kwargs(args: argparse.Namespace) -> dict[str, Path]:
+    kwargs: dict[str, Path] = {}
+    for name in ("themes_dir", "conf_dir", "fonts_dir"):
+        value = getattr(args, name, None)
+        if value is not None:
+            kwargs[name] = Path(value)
+    return kwargs
+
+
+def cmd_sddm_list(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
+    return {"themes": list_sddm_themes(**_theme_dir_kwargs(args))}
+
+
+def cmd_sddm_status(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
+    return asdict(get_sddm_status(**_theme_dir_kwargs(args)))
+
+
+def cmd_sddm_install(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
+    path = install_sddm_theme(
+        args.theme,
+        runner=ctx.runner,
+        offline=args.offline,
+        **_theme_dir_kwargs(args),
+    )
+    return {"theme": args.theme, "path": path, "offline": bool(args.offline)}
+
+
+def cmd_sddm_switch(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
+    path = switch_sddm_theme(
+        args.theme,
+        persist_dir=ctx.persist_dir,
+        allow_uninstalled=args.allow_uninstalled,
+        **_theme_dir_kwargs(args),
+    )
+    return {
+        "theme": args.theme,
+        "conf_path": path,
+        "state_path": ctx.persist_state_dir / "sddm_theme",
+    }
+
+
+def _session_dir_kwargs(args: argparse.Namespace) -> dict[str, Path]:
+    kwargs: dict[str, Path] = {}
+    for name in ("wayland_dir", "x11_dir", "sddm_conf_dir"):
+        value = getattr(args, name, None)
+        if value is not None:
+            kwargs[name] = Path(value)
+    return kwargs
+
+
+def cmd_session_list(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
+    sessions = list_sessions(
+        ctx.config_dir, ctx.persist_dir, **_session_dir_kwargs(args)
+    )
+    return {"sessions": sessions}
+
+
+def cmd_session_switch(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
+    kwargs = _session_dir_kwargs(args)
+    if getattr(args, "sddm_state", None) is not None:
+        kwargs["sddm_state_path"] = Path(args.sddm_state)
+    result = switch_session(
+        args.session_id,
+        config_dir=ctx.config_dir,
+        persist_dir=ctx.persist_dir,
+        home_dir=ctx.home_dir,
+        state_dir=ctx.state_dir,
+        preset=args.preset,
+        variant=args.variant,
+        apply_dotfiles=not args.no_dots,
+        reload=not args.no_reload,
+        runner=ctx.runner,
+        **kwargs,
+    )
+    return asdict(result)
+
+
+def cmd_tutorial_status(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
+    return {
+        "disabled": is_tutorial_disabled(ctx.persist_dir),
+        "state_path": str(tutorial_state_path(ctx.persist_dir)),
+    }
+
+
+def _set_tutorial(ctx: Context, disabled: bool) -> dict[str, Any]:
+    path = set_tutorial_disabled(disabled, ctx.persist_dir)
+    return {"disabled": is_tutorial_disabled(ctx.persist_dir), "state_path": str(path)}
+
+
+def cmd_tutorial_enable(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
+    return _set_tutorial(ctx, False)
+
+
+def cmd_tutorial_disable(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
+    return _set_tutorial(ctx, True)
 
 
 def cmd_persist_list(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
@@ -597,6 +736,7 @@ def cmd_dots_apply(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
         ctx.home_dir,
         ctx.state_dir,
         packages=list(args.pkg) or None,
+        variant=args.variant,
         conflict_policy=args.conflict_policy,
         reload_hyprland=not args.no_reload,
         runner=ctx.runner,
@@ -927,6 +1067,32 @@ def build_parser() -> argparse.ArgumentParser:
     )
     boot_sync.add_argument("--type", choices=BOOTLOADER_TYPES, default="auto")
     boot_sync.add_argument("--root-uuid", help="root filesystem UUID")
+    boot_sync.add_argument(
+        "--grub-etc-dir",
+        type=Path,
+        default=None,
+        help="directory for the grub.d 42_ephemeros snippet (default: /etc/grub.d for /boot)",
+    )
+    boot_sync.add_argument(
+        "--no-mkconfig", action="store_true", help="skip running grub-mkconfig"
+    )
+    boot_theme = _leaf(
+        boot_sub,
+        "theme",
+        parents,
+        "bootloader theme",
+        cmd_bootloader_theme,
+        help="render and persist the GRUB gfxmenu theme",
+    )
+    boot_theme.add_argument("--mode", choices=GRUB_THEME_MODES, required=True)
+    boot_theme.add_argument("--preset", help="preset palette to sync in preset-sync mode")
+    boot_theme.add_argument("--theme", help="explicit palette name (wins over --preset)")
+    boot_theme.add_argument(
+        "--grub-default", type=Path, default=None, help="sysconfig file to update GRUB_THEME in"
+    )
+    boot_theme.add_argument(
+        "--no-mkconfig", action="store_true", help="skip running grub-mkconfig"
+    )
 
     persist = _leaf(top, "persist", parents, "persist", cmd_persist_list, help="persistent state")
     persist_sub = persist.add_subparsers(dest="_action", metavar="ACTION", required=True)
@@ -967,6 +1133,9 @@ def build_parser() -> argparse.ArgumentParser:
     apply.add_argument("--preset", required=True)
     apply.add_argument("--pkg", action="append", default=[], metavar="PACKAGE")
     apply.add_argument(
+        "--variant", help="shell variant from preset.yaml (selects its dot_packages)"
+    )
+    apply.add_argument(
         "--conflict-policy", choices=("backup", "fail", "overwrite"), default="backup"
     )
     apply.add_argument("--no-reload", action="store_true", help="skip the desktop reload")
@@ -978,6 +1147,100 @@ def build_parser() -> argparse.ArgumentParser:
     _leaf(dots_sub, "diff", parents, "dots diff", cmd_dots_diff, help="report dotfile drift")
     _leaf(
         dots_sub, "reload", parents, "dots reload", cmd_dots_reload, help="reload the running desktop"
+    )
+
+    sddm = _leaf(top, "sddm", parents, "sddm", cmd_sddm_list, help="SDDM greeter themes")
+    sddm_sub = sddm.add_subparsers(dest="_action", metavar="ACTION", required=True)
+    sddm_list = _leaf(
+        sddm_sub, "list", parents, "sddm list", cmd_sddm_list, help="known/installed themes"
+    )
+    sddm_list.add_argument("--themes-dir", type=Path, default=None)
+    sddm_list.add_argument("--conf-dir", type=Path, default=None)
+    sddm_status = _leaf(
+        sddm_sub, "status", parents, "sddm status", cmd_sddm_status, help="current greeter theme"
+    )
+    sddm_status.add_argument("--themes-dir", type=Path, default=None)
+    sddm_status.add_argument("--conf-dir", type=Path, default=None)
+    sddm_install = _leaf(
+        sddm_sub,
+        "install",
+        parents,
+        "sddm install",
+        cmd_sddm_install,
+        help="clone (or placeholder) a theme",
+    )
+    sddm_install.add_argument("theme", choices=SDDM_THEME_CHOICES)
+    sddm_install.add_argument("--themes-dir", type=Path, default=None)
+    sddm_install.add_argument("--fonts-dir", type=Path, default=None)
+    sddm_install.add_argument(
+        "--offline", action="store_true", help="write a placeholder instead of cloning"
+    )
+    sddm_switch = _leaf(
+        sddm_sub, "switch", parents, "sddm switch", cmd_sddm_switch, help="activate a theme"
+    )
+    sddm_switch.add_argument("theme", choices=SDDM_THEME_CHOICES)
+    sddm_switch.add_argument("--themes-dir", type=Path, default=None)
+    sddm_switch.add_argument("--conf-dir", type=Path, default=None)
+    sddm_switch.add_argument(
+        "--allow-uninstalled", action="store_true", help="skip the installed-directory check"
+    )
+
+    session = _leaf(top, "session", parents, "session", cmd_session_list, help="desktop sessions")
+    session_sub = session.add_subparsers(dest="_action", metavar="ACTION", required=True)
+    session_list = _leaf(
+        session_sub, "list", parents, "session list", cmd_session_list, help="discover sessions"
+    )
+    session_list.add_argument("--wayland-dir", type=Path, default=None)
+    session_list.add_argument("--x11-dir", type=Path, default=None)
+    session_switch = _leaf(
+        session_sub,
+        "switch",
+        parents,
+        "session switch",
+        cmd_session_switch,
+        help="activate a session and re-stow its dots",
+    )
+    session_switch.add_argument("session_id", help="session id (the .desktop stem or preset name)")
+    session_switch.add_argument("--preset", help="preset whose dots to apply")
+    session_switch.add_argument("--variant", help="shell variant of that preset")
+    session_switch.add_argument(
+        "--no-dots", action="store_true", help="journal the session without re-stowing"
+    )
+    session_switch.add_argument("--no-reload", action="store_true", help="skip the desktop reload")
+    session_switch.add_argument(
+        "--sddm-state", type=Path, default=None, help="SDDM state.conf to mirror the choice into"
+    )
+    session_switch.add_argument("--sddm-conf-dir", type=Path, default=None)
+    session_switch.add_argument("--wayland-dir", type=Path, default=None)
+    session_switch.add_argument("--x11-dir", type=Path, default=None)
+
+    tutorial = _leaf(
+        top, "tutorial", parents, "tutorial", cmd_tutorial_status, help="first-boot tutorial"
+    )
+    tutorial_sub = tutorial.add_subparsers(dest="_action", metavar="ACTION", required=True)
+    _leaf(
+        tutorial_sub,
+        "status",
+        parents,
+        "tutorial status",
+        cmd_tutorial_status,
+        help="report whether the tutorial is disabled",
+    )
+    _leaf(
+        tutorial_sub,
+        "enable",
+        parents,
+        "tutorial enable",
+        cmd_tutorial_enable,
+        help="show the tutorial again",
+    )
+    _leaf(
+        tutorial_sub,
+        "disable",
+        parents,
+        "tutorial disable",
+        cmd_tutorial_disable,
+        help="suppress the tutorial",
     )
 
     pkg = _leaf(top, "pkg", parents, "pkg", cmd_pkg_diff, help="package state")
