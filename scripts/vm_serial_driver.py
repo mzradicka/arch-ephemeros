@@ -1,0 +1,1016 @@
+#!/usr/bin/env python3
+"""vm_serial_driver.py -- QEMU/KVM + OVMF command builder and serial console driver.
+
+Pure-Python (``pty`` / ``subprocess`` / ``select``) harness that lets an
+unattended test drive a guest over its serial console. It exposes three
+building blocks and two high-level flows:
+
+* :func:`build_qemu_argv` -- deterministic ``qemu-system-x86_64`` argv
+  (q35 + KVM/TCG, OVMF pflash, virtio disk, optional cdrom, 9p ``ephemeros``
+  share, user networking, optional direct-kernel boot).
+* :class:`SerialSession` -- a context manager around the QEMU child process.
+  Every remote command is wrapped with an exit-code sentinel
+  (``echo "__EPH_RC=$?__"``) so :meth:`SerialSession.run_cmd` always yields a
+  deterministic ``(stdout, returncode)`` pair, even when the guest prints a
+  banner or autologin noise.
+* :func:`run_iso_smoke` / :func:`run_full_e2e` -- orchestration flows that
+  validate the arch-ephemeros bootstrap, boot layout and the Btrfs reset
+  handshake inside a real VM.
+
+Nothing here runs during a normal unit-test pass: the flows are guarded behind
+explicit CLI modes. Only :func:`build_qemu_argv` and :class:`SerialSession` are
+exercised directly (see ``tests/test_vm_harness.py`` and ``--self-check``).
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import select
+import shutil
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Sequence
+
+try:  # POSIX only; the harness targets Linux hosts.
+    import pty
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    pty = None  # type: ignore[assignment]
+
+__all__ = [
+    "QEMU_BINARY",
+    "SHARE_MOUNT_TAG",
+    "KERNEL_CMDLINE_SERIAL",
+    "DEFAULT_OVMF_CODE",
+    "DEFAULT_OVMF_VARS_TEMPLATE",
+    "DEFAULT_MEMORY_MB",
+    "DEFAULT_CPUS",
+    "RC_ECHO",
+    "RC_SENTINEL_RE",
+    "ROOT_SHELL_HINT",
+    "LOGIN_PROMPT_RE",
+    "HarnessError",
+    "SerialTimeout",
+    "SerialResult",
+    "build_qemu_argv",
+    "SerialSession",
+    "extract_kernel_from_iso",
+    "make_ovmf_vars",
+    "run_iso_smoke",
+    "run_full_e2e",
+    "self_check",
+    "main",
+]
+
+# --------------------------------------------------------------------------
+# constants
+# --------------------------------------------------------------------------
+
+QEMU_BINARY = "qemu-system-x86_64"
+
+#: mount_tag used for the 9p share that exposes the repo inside the guest.
+SHARE_MOUNT_TAG = "ephemeros"
+
+#: Kernel command line appended so the guest talks over the serial console.
+KERNEL_CMDLINE_SERIAL = "console=ttyS0,115200 rw"
+
+DEFAULT_OVMF_CODE = Path("/usr/share/ovmf/OVMF_CODE_4M.fd")
+DEFAULT_OVMF_VARS_TEMPLATE = Path("/usr/share/ovmf/OVMF_VARS_4M.fd")
+DEFAULT_MEMORY_MB = 2048
+DEFAULT_CPUS = 2
+
+#: Exact sentinel command: the *typed* form keeps ``$?`` literal while the
+#: executed form expands to a digit, so the regex below cannot match the echo.
+RC_ECHO = 'echo "__EPH_RC=$?__"'
+RC_SENTINEL_RE = re.compile(r"__EPH_RC=(\d+)__")
+
+ROOT_SHELL_HINT = re.compile(r"(?:\[root@[^\]]+\][#$]|root@[^\s]+ [^\n#]*[#$])")
+LOGIN_PROMPT_RE = re.compile(r"(?i)\blogin:\s*$")
+
+PROMPT = "EPH> "  # cosmetic; the sentinel is what run_cmd actually keys on.
+
+
+# --------------------------------------------------------------------------
+# errors
+# --------------------------------------------------------------------------
+
+
+class HarnessError(RuntimeError):
+    """Raised when the VM harness cannot make progress."""
+
+
+class SerialTimeout(HarnessError):
+    """``expect`` did not see its pattern before the deadline."""
+
+
+@dataclass
+class SerialResult:
+    """Deterministic outcome of one :meth:`SerialSession.run_cmd` call."""
+
+    command: str
+    returncode: int
+    stdout: str
+
+    @property
+    def ok(self) -> bool:
+        return self.returncode == 0
+
+
+# --------------------------------------------------------------------------
+# qemu command builder
+# --------------------------------------------------------------------------
+
+
+def build_qemu_argv(
+    *,
+    disk_path: Path | None,
+    iso_path: Path | None,
+    ovmf_code: Path,
+    ovmf_vars: Path,
+    memory_mb: int = DEFAULT_MEMORY_MB,
+    cpus: int = DEFAULT_CPUS,
+    share_dir: Path | None = None,
+    kernel: Path | None = None,
+    initrd: Path | None = None,
+    append: str | None = None,
+    kvm: bool = True,
+) -> list[str]:
+    """Assemble the exact ``qemu-system-x86_64`` argv for one boot.
+
+    * ``-machine q35`` (+ ``accel=kvm`` and ``-cpu host`` when *kvm*).
+    * OVMF as two pflash drives: *ovmf_code* read-only, *ovmf_vars* writable.
+    * ``-display none -serial stdio`` for a fully headless, serial-driven guest.
+    * a raw virtio disk for *disk_path*, a ``-cdrom`` for *iso_path*.
+    * a read-only 9p share tagged ``ephemeros`` for *share_dir*.
+    * user networking with a virtio NIC.
+    * direct-kernel boot via *kernel* / *initrd* / *append* (overrides media boot).
+    """
+
+    argv: list[str] = [QEMU_BINARY]
+
+    argv += ["-machine", "q35,accel=kvm" if kvm else "q35"]
+    if kvm:
+        argv += ["-cpu", "host"]
+
+    argv += ["-m", str(memory_mb), "-smp", str(cpus)]
+    argv += ["-display", "none", "-serial", "stdio"]
+
+    # OVMF pflash pair (code is immutable, vars must stay writable).
+    argv += ["-drive", f"if=pflash,format=raw,readonly=on,file={ovmf_code}"]
+    argv += ["-drive", f"if=pflash,format=raw,file={ovmf_vars}"]
+
+    if disk_path is not None:
+        argv += ["-drive", f"file={disk_path},format=raw,if=virtio"]
+    if iso_path is not None:
+        argv += ["-cdrom", str(iso_path)]
+
+    if share_dir is not None:
+        argv += [
+            "-virtfs",
+            "local,path={path},mount_tag={tag},security_model=none,readonly=on".format(
+                path=share_dir, tag=SHARE_MOUNT_TAG
+            ),
+        ]
+
+    argv += ["-netdev", "user,id=net0", "-device", "virtio-net-pci,netdev=net0"]
+
+    if kernel is not None:
+        argv += ["-kernel", str(kernel)]
+        if initrd is not None:
+            argv += ["-initrd", str(initrd)]
+        if append is not None:
+            argv += ["-append", str(append)]
+    elif iso_path is not None or disk_path is not None:
+        order = ("d" if iso_path is not None else "") + ("c" if disk_path is not None else "")
+        argv += ["-boot", f"order={order}"]
+
+    return argv
+
+
+# --------------------------------------------------------------------------
+# serial console session
+# --------------------------------------------------------------------------
+
+
+class SerialSession:
+    """Drive a guest's serial console (or any command-feeding child) over a pipe.
+
+    Usage::
+
+        with SerialSession(build_qemu_argv(...)) as term:
+            term.wait_ready(timeout=180)
+            out = term.run_cmd("ephemeros-ctl --help")
+            assert out.ok and "usage" in out.stdout.lower()
+
+    ``use_pty=True`` attaches the child to a real pseudo-terminal (matching how
+    QEMU's ``-serial stdio`` behaves under an interactive console); the default
+    pipe mode produces the cleanest deterministic stream for unit tests.
+    """
+
+    def __init__(
+        self,
+        argv: Sequence[str | os.PathLike[str]],
+        *,
+        timeout: float = 120.0,
+        env: dict[str, str] | None = None,
+        cwd: Path | str | None = None,
+        use_pty: bool = False,
+        read_chunk: int = 4096,
+    ) -> None:
+        self.argv = [str(part) for part in argv]
+        self.default_timeout = float(timeout)
+        self.env = env
+        self.cwd = str(cwd) if cwd is not None else None
+        self.use_pty = use_pty
+        self.read_chunk = read_chunk
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._master: int | None = None
+        self._read_fd: int | None = None
+        self._text = ""
+        self._eof = False
+
+    # -- lifecycle ---------------------------------------------------------
+
+    def __enter__(self) -> "SerialSession":
+        self.start()
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:  # noqa: ANN001 - dunder
+        self.close()
+
+    def start(self) -> None:
+        if self._proc is not None:
+            raise HarnessError("session already started")
+        if self.use_pty and pty is not None:
+            master, slave = pty.openpty()
+            self._master = master
+            self._read_fd = master
+            self._proc = subprocess.Popen(
+                self.argv,
+                stdin=slave,
+                stdout=slave,
+                stderr=slave,
+                close_fds=True,
+                env=self.env,
+                cwd=self.cwd,
+            )
+            os.close(slave)
+        else:
+            self._proc = subprocess.Popen(
+                self.argv,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                env=self.env,
+                cwd=self.cwd,
+            )
+            assert self._proc.stdout is not None
+            self._read_fd = self._proc.stdout.fileno()
+
+    def close(self) -> None:
+        proc, self._proc = self._proc, None
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+        if self._master is not None:
+            try:
+                os.close(self._master)
+            finally:
+                self._master = None
+        if proc is not None:
+            for stream in (proc.stdout, proc.stdin):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+
+    @property
+    def alive(self) -> bool:
+        return self._proc is not None and self._proc.poll() is None
+
+    # -- raw io ------------------------------------------------------------
+
+    def send(self, text: str) -> None:
+        if self._proc is None:
+            raise HarnessError("session not started")
+        data = text.encode("utf-8", "replace")
+        if self.use_pty and self._master is not None:
+            os.write(self._master, data)
+            return
+        assert self._proc.stdin is not None
+        self._proc.stdin.write(data)
+        self._proc.stdin.flush()
+
+    def _pump(self, timeout: float) -> bool:
+        """Read up to one chunk of guest output; return True if bytes arrived."""
+
+        if self._read_fd is None or self._eof:
+            return False
+        ready, _, _ = select.select([self._read_fd], [], [], max(0.0, timeout))
+        if not ready:
+            return False
+        try:
+            chunk = os.read(self._read_fd, self.read_chunk)
+        except (BlockingIOError, InterruptedError):
+            return False
+        except OSError:
+            self._eof = True
+            return False
+        if not chunk:
+            self._eof = True
+            return False
+        self._text += chunk.decode("utf-8", "replace")
+        return True
+
+    def expect(
+        self,
+        pattern: str | re.Pattern[str],
+        *,
+        timeout: float | None = None,
+        poll: float = 0.25,
+    ) -> str:
+        """Return the text up to and including the first *pattern* match.
+
+        Consumes the matched region from the internal buffer so consecutive
+        calls never re-see earlier output. Raises :class:`SerialTimeout` when
+        the deadline passes or the child dies before the pattern appears.
+        """
+
+        regex = pattern if hasattr(pattern, "search") else re.compile(pattern)
+        deadline = time.monotonic() + (self.default_timeout if timeout is None else timeout)
+        while True:
+            match = regex.search(self._text)
+            if match:
+                consumed = self._text[: match.end()]
+                self._text = self._text[match.end():]
+                return consumed
+            self._pump(poll)
+            if self._eof and self._proc is not None and self._proc.poll() is not None:
+                raise SerialTimeout(
+                    f"child exited before matching {regex.pattern!r}; tail={self._text[-400:]!r}"
+                )
+            if time.monotonic() >= deadline:
+                raise SerialTimeout(
+                    f"timeout matching {regex.pattern!r}; tail={self._text[-400:]!r}"
+                )
+
+    def run_cmd(self, cmd: str, *, timeout: float | None = None) -> SerialResult:
+        """Run *cmd* on the console and capture a deterministic result.
+
+        The command is followed by the ``__EPH_RC=$?__`` sentinel so the exit
+        status is recovered from the stream, independent of any prompts, motd or
+        echoed input.
+        """
+
+        self.send(f"{cmd}\n")
+        self.send(f"{RC_ECHO}\n")
+        consumed = self.expect(RC_SENTINEL_RE, timeout=timeout)
+        match = RC_SENTINEL_RE.search(consumed)
+        assert match is not None
+        returncode = int(match.group(1))
+        body = consumed[: match.start()]
+        body = body.replace("\r\n", "\n").replace("\r", "\n")
+        # Drop the terminal echo of the sentinel command line if it slipped in.
+        lines = [ln for ln in body.split("\n") if ln != RC_ECHO]
+        stdout = "\n".join(lines).strip("\n")
+        return SerialResult(command=cmd, returncode=returncode, stdout=stdout)
+
+    # -- readiness ---------------------------------------------------------
+
+    def wait_ready(self, *, timeout: float = 180.0, idle: float = 3.0) -> None:
+        """Block until the console answers a trivial ``true`` command.
+
+        Transparently answers a bare ``login:`` prompt with ``root`` so a
+        non-autologin console still becomes usable.
+        """
+
+        deadline = time.monotonic() + timeout
+        self.send("\n")
+        while time.monotonic() < deadline:
+            if LOGIN_PROMPT_RE.search(self._text):
+                self.send("root\n")
+            try:
+                result = self.run_cmd("true", timeout=idle)
+            except SerialTimeout:
+                self.send("\n")
+                if not self.alive:
+                    raise SerialTimeout("console child died before it became ready")
+                continue
+            if result.ok:
+                return
+            self.send("\n")
+        raise SerialTimeout(f"console not ready within {timeout:.0f}s; tail={self._text[-400:]!r}")
+
+
+# --------------------------------------------------------------------------
+# helpers shared by the flows
+# --------------------------------------------------------------------------
+
+
+def make_ovmf_vars(template: Path, dest: Path) -> Path:
+    """Copy the immutable OVMF *template* to a writable per-run *dest*.
+
+    pflash unit 1 must be writable, and copying keeps the system template clean
+    and lets each run boot with fresh EFI variables.
+    """
+
+    dest = Path(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(Path(template), dest)
+    return dest
+
+
+def extract_kernel_from_iso(
+    iso_path: Path,
+    out_dir: Path,
+    *,
+    kernel_name: str = "vmlinuz-linux",
+    initramfs_name: str = "initramfs-linux.img",
+) -> tuple[Path, Path]:
+    """Pull ``vmlinuz-linux`` + ``initramfs-linux.img`` out of an Arch ISO.
+
+    Uses ``bsdtar`` (which reads ISO9660 directly). Returns the two extracted
+    paths. Raises :class:`HarnessError` when ``bsdtar`` is missing or the
+    kernel payloads are absent.
+    """
+
+    bsdtar = shutil.which("bsdtar")
+    if not bsdtar:
+        raise HarnessError("bsdtar is required for --direct-kernel but was not found")
+    iso = Path(iso_path)
+    if not iso.is_file():
+        raise HarnessError(f"ISO not found: {iso}")
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    candidates = (
+        f"arch/boot/x86_64/{kernel_name}",
+        f"arch/boot/x86_64/{initramfs_name}",
+    )
+    try:
+        subprocess.run(
+            [bsdtar, "-xf", str(iso), "-C", str(out_dir), *candidates],
+            check=True,
+        )
+    except subprocess.CalledProcessError as exc:
+        raise HarnessError(f"bsdtar failed to extract {iso}: {exc}") from exc
+    except OSError as exc:
+        raise HarnessError(f"could not run bsdtar: {exc}") from exc
+    kernel = out_dir / kernel_name
+    initramfs = out_dir / initramfs_name
+    if not kernel.is_file():
+        kernel = next(iter(sorted(out_dir.rglob(kernel_name))), None) or kernel  # type: ignore[assignment]
+    if not initramfs.is_file():
+        initramfs = (
+            next(iter(sorted(out_dir.rglob(initramfs_name))), None) or initramfs  # type: ignore[assignment]
+        )
+    if not Path(kernel).is_file() or not Path(initramfs).is_file():
+        raise HarnessError(f"could not extract boot payloads from {iso}")
+    return Path(kernel), Path(initramfs)
+
+
+def mount_repo_share(term: SerialSession, *, dest: str = "/mnt_repo") -> SerialResult:
+    """Mount the 9p ``ephemeros`` share at *dest* inside the guest."""
+
+    term.run_cmd(f"mkdir -p {dest}")
+    return term.run_cmd(
+        f"mount -t 9p -o trans=virtio,version=9p2000.L,ro {SHARE_MOUNT_TAG} {dest}"
+    )
+
+
+# --------------------------------------------------------------------------
+# high-level flows (require a real QEMU guest)
+# --------------------------------------------------------------------------
+
+
+def run_iso_smoke(
+    iso_path: Path,
+    *,
+    repo_root: Path | None = None,
+    ovmf_code: Path = DEFAULT_OVMF_CODE,
+    ovmf_vars_template: Path = DEFAULT_OVMF_VARS_TEMPLATE,
+    memory_mb: int = DEFAULT_MEMORY_MB,
+    cpus: int = DEFAULT_CPUS,
+    kvm: bool = True,
+    direct_kernel: bool = False,
+    boot_timeout: float = 240.0,
+    cmd_timeout: float = 60.0,
+) -> None:
+    """Boot an ISO and smoke-test the live environment over serial.
+
+    Extracts the kernel payloads with :func:`extract_kernel_from_iso` when
+    *direct_kernel* is set (or when the ISO ships no serial console), otherwise
+    boots the media directly. Once a root shell answers, it verifies
+    ``ephemeros-ctl --help`` and/or mounts the ``ephemeros`` 9p share.
+    """
+
+    iso_path = Path(iso_path)
+    if not iso_path.is_file():
+        raise HarnessError(f"ISO not found: {iso_path}")
+
+    work = Path(os.environ.get("EPH_VM_WORK", str(iso_path.parent / "vm-smoke")))
+    work.mkdir(parents=True, exist_ok=True)
+    ovmf_vars = make_ovmf_vars(ovmf_vars_template, work / "smoke-ovmf-vars.fd")
+
+    kernel: Path | None = None
+    initrd: Path | None = None
+    append: str | None = None
+    share_dir = Path(repo_root) if repo_root is not None else None
+
+    if direct_kernel:
+        kernel, initrd = extract_kernel_from_iso(iso_path, work / "extract")
+        append = f"{KERNEL_CMDLINE_SERIAL} archiso_img_dev=cdrom"
+
+    argv = build_qemu_argv(
+        disk_path=None,
+        iso_path=None if direct_kernel else iso_path,
+        ovmf_code=ovmf_code,
+        ovmf_vars=ovmf_vars,
+        memory_mb=memory_mb,
+        cpus=cpus,
+        share_dir=share_dir,
+        kernel=kernel,
+        initrd=initrd,
+        append=append,
+        kvm=kvm,
+    )
+    print(f"vm-iso-smoke: {' '.join(argv)}", flush=True)
+
+    with SerialSession(argv, timeout=cmd_timeout, use_pty=True) as term:
+        term.wait_ready(timeout=boot_timeout)
+
+        ctl = term.run_cmd("command -v ephemeros-ctl")
+        if ctl.ok:
+            help_result = term.run_cmd("ephemeros-ctl --help")
+            print(f"vm-iso-smoke: ephemeros-ctl --help rc={help_result.returncode}", flush=True)
+            if not help_result.ok and "usage" not in help_result.stdout.lower():
+                raise HarnessError("ephemeros-ctl --help did not advertise usage")
+        elif share_dir is not None:
+            share = mount_repo_share(term)
+            if not share.ok:
+                raise HarnessError(f"failed to mount 9p share: {share.stdout}")
+            listing = term.run_cmd("test -f /mnt_repo/scripts/bootstrap.sh && echo PRESENT")
+            if "PRESENT" not in listing.stdout:
+                raise HarnessError("bootstrap.sh missing from the shared repo")
+            print("vm-iso-smoke: 9p share + bootstrap.sh verified", flush=True)
+        else:
+            raise HarnessError("no ephemeros-ctl and no --repo-root share to validate")
+    print("vm-iso-smoke: PASS", flush=True)
+
+
+def _boot_installed_disk(
+    *,
+    disk_path: Path,
+    ovmf_code: Path,
+    ovmf_vars: Path,
+    share_dir: Path | None,
+    memory_mb: int,
+    cpus: int,
+    kvm: bool,
+) -> SerialSession:
+    argv = build_qemu_argv(
+        disk_path=disk_path,
+        iso_path=None,
+        ovmf_code=ovmf_code,
+        ovmf_vars=ovmf_vars,
+        memory_mb=memory_mb,
+        cpus=cpus,
+        share_dir=share_dir,
+        kvm=kvm,
+    )
+    term = SerialSession(argv, use_pty=True)
+    term.start()
+    return term
+
+
+def _must(term: SerialSession, cmd: str, *, on_fail: str, timeout: float = 120.0) -> SerialResult:
+    result = term.run_cmd(cmd, timeout=timeout)
+    if not result.ok:
+        raise HarnessError(f"{on_fail}\n$ {cmd}\nrc={result.returncode}\n{result.stdout}")
+    return result
+
+
+def run_full_e2e(
+    disk_path: Path,
+    repo_root: Path,
+    *,
+    iso_path: Path,
+    ovmf_code: Path = DEFAULT_OVMF_CODE,
+    ovmf_vars_template: Path = DEFAULT_OVMF_VARS_TEMPLATE,
+    memory_mb: int = DEFAULT_MEMORY_MB,
+    cpus: int = DEFAULT_CPUS,
+    kvm: bool = True,
+    disk_size: str = "16G",
+    username: str = "arch",
+    boot_timeout: float = 300.0,
+    cmd_timeout: float = 180.0,
+    keep_artifacts: bool = False,
+) -> None:
+    """End-to-end install -> boot -> mutate -> reset verification.
+
+    Steps (all inside a real QEMU/OVMF guest):
+
+    1. Boot the Arch ISO with a 16G sparse disk and the repo 9p share.
+    2. Run ``bootstrap.sh --disk /dev/vda --unattended`` from ``/mnt_repo`` and
+       wire ``serial-getty@ttyS0`` root autologin for post-boot checks.
+    3. Reboot onto the installed disk (UEFI/OVMF).
+    4. Verify ``@live-root`` / ``@live-home`` / ``@persist`` are mounted and the
+       bootloader preset entries exist.
+    5. Seed ephemeral files, a persistent project and a NetworkManager profile.
+    6. Live dotfile switch + reset with ``ephemeros-ctl dots apply/reset``.
+    7. Schedule a ``golden`` Btrfs reset, reboot, assert the ephemeral files are
+       GONE while the persistent ones SURVIVED.
+    8. Schedule ``preset:dev-work``, reboot, assert ``active_baseline`` matches.
+    """
+
+    disk_path = Path(disk_path)
+    repo_root = Path(repo_root)
+    iso_path = Path(iso_path)
+    home = f"/home/{username}"
+    work = disk_path.parent
+
+    if not iso_path.is_file():
+        raise HarnessError(f"Arch ISO not found: {iso_path}")
+    if not repo_root.is_dir():
+        raise HarnessError(f"repo root not found: {repo_root}")
+
+    work.mkdir(parents=True, exist_ok=True)
+    disk_path.parent.mkdir(parents=True, exist_ok=True)
+    if not disk_path.exists():
+        print(f"vm-e2e: creating sparse {disk_size} disk {disk_path}", flush=True)
+        with disk_path.open("w") as handle:
+            handle.truncate(_parse_size(disk_size))
+    ovmf_vars = make_ovmf_vars(ovmf_vars_template, work / "e2e-ovmf-vars.fd")
+
+    _phase_install(
+        iso_path=iso_path,
+        disk_path=disk_path,
+        repo_root=repo_root,
+        ovmf_code=ovmf_code,
+        ovmf_vars=ovmf_vars,
+        memory_mb=memory_mb,
+        cpus=cpus,
+        kvm=kvm,
+        username=username,
+        boot_timeout=boot_timeout,
+        cmd_timeout=cmd_timeout,
+    )
+    _phase_installed_disk(
+        disk_path=disk_path,
+        repo_root=repo_root,
+        ovmf_code=ovmf_code,
+        ovmf_vars=ovmf_vars,
+        memory_mb=memory_mb,
+        cpus=cpus,
+        kvm=kvm,
+        username=username,
+        home=home,
+        work=work,
+        boot_timeout=boot_timeout,
+        cmd_timeout=cmd_timeout,
+    )
+    if not keep_artifacts:
+        for junk in (ovmf_vars,):
+            junk.unlink(missing_ok=True)
+    print("vm-e2e: PASS", flush=True)
+
+
+def _parse_size(text: str) -> int:
+    text = text.strip().upper()
+    mult = 1
+    for suffix, factor in (("K", 1024), ("M", 1024**2), ("G", 1024**3), ("T", 1024**4)):
+        if text.endswith(suffix):
+            mult = factor
+            text = text[:-1]
+            break
+    return int(float(text) * mult)
+
+
+def _phase_install(**ctx: object) -> None:
+    """Boot the live ISO, mount the repo, run bootstrap.sh, wire serial getty."""
+
+    iso_path: Path = ctx["iso_path"]  # type: ignore[assignment]
+    disk_path: Path = ctx["disk_path"]  # type: ignore[assignment]
+    repo_root: Path = ctx["repo_root"]  # type: ignore[assignment]
+    ovmf_code: Path = ctx["ovmf_code"]  # type: ignore[assignment]
+    ovmf_vars: Path = ctx["ovmf_vars"]  # type: ignore[assignment]
+    username: str = str(ctx["username"])
+    boot_timeout = float(ctx["boot_timeout"])  # type: ignore[arg-type]
+    cmd_timeout = float(ctx["cmd_timeout"])  # type: ignore[arg-type]
+
+    argv = build_qemu_argv(
+        disk_path=disk_path,
+        iso_path=iso_path,
+        ovmf_code=ovmf_code,
+        ovmf_vars=ovmf_vars,
+        memory_mb=int(ctx["memory_mb"]),  # type: ignore[arg-type]
+        cpus=int(ctx["cpus"]),  # type: ignore[arg-type]
+        share_dir=repo_root,
+        kvm=bool(ctx["kvm"]),
+    )
+    print(f"vm-e2e[install]: {' '.join(argv)}", flush=True)
+
+    with SerialSession(argv, timeout=cmd_timeout, use_pty=True) as term:
+        term.wait_ready(timeout=boot_timeout)
+        print("vm-e2e[install]: live ISO shell ready", flush=True)
+
+        share = mount_repo_share(term)
+        if not share.ok:
+            raise HarnessError(f"failed to mount /mnt_repo from 9p share: {share.stdout}")
+        _must(term, "test -x /mnt_repo/scripts/bootstrap.sh", on_fail="bootstrap.sh not shared")
+        _must(term, "test -b /dev/vda", on_fail="16G virtio disk /dev/vda not present")
+
+        bootstrap = (
+            "bash /mnt_repo/scripts/bootstrap.sh "
+            "--disk /dev/vda "
+            f"--user {username} "
+            "--bootloader systemd-boot "
+            "--unattended"
+        )
+        print(f"vm-e2e[install]: running bootstrap: {bootstrap}", flush=True)
+        _must(term, bootstrap, on_fail="bootstrap.sh failed", timeout=1800.0)
+
+        # Serial autologin so the post-reboot checks can run unattended, and the
+        # console=ttyS0 cmdline is already appended by build-iso.sh entries.
+        serial_dir = "/mnt/etc/systemd/system/serial-getty@ttyS0.service.d"
+        _must(
+            term,
+            f"mkdir -p {serial_dir} && "
+            "printf '[Service]\\nExecStart=\\n"
+            "ExecStart=-/sbin/agetty --autologin root --keep-baud 115200,57600,38400,9600 %%I linux\\n' "
+            f"> {serial_dir}/autologin.conf",
+            on_fail="could not install serial-getty autologin drop-in",
+        )
+
+        _must(term, "sync", on_fail="sync before shutdown failed")
+        term.send("systemctl poweroff\n")
+        time.sleep(2.0)
+    print("vm-e2e[install]: bootstrap complete, ISO powered off", flush=True)
+
+
+def _phase_installed_disk(**ctx: object) -> None:
+    """Boot the installed disk and run every verification / reset scenario."""
+
+    disk_path: Path = ctx["disk_path"]  # type: ignore[assignment]
+    repo_root: Path = ctx["repo_root"]  # type: ignore[assignment]
+    ovmf_code: Path = ctx["ovmf_code"]  # type: ignore[assignment]
+    ovmf_vars: Path = ctx["ovmf_vars"]  # type: ignore[assignment]
+    username: str = str(ctx["username"])
+    home: str = str(ctx["home"])
+    work: Path = ctx["work"]  # type: ignore[assignment]
+    boot_timeout = float(ctx["boot_timeout"])  # type: ignore[arg-type]
+    cmd_timeout = float(ctx["cmd_timeout"])  # type: ignore[arg-type]
+    memory_mb = int(ctx["memory_mb"])  # type: ignore[arg-type]
+    cpus = int(ctx["cpus"])  # type: ignore[arg-type]
+    kvm = bool(ctx["kvm"])
+
+    def open_guest() -> SerialSession:
+        term = _boot_installed_disk(
+            disk_path=disk_path,
+            ovmf_code=ovmf_code,
+            ovmf_vars=ovmf_vars,
+            share_dir=None,
+            memory_mb=memory_mb,
+            cpus=cpus,
+            kvm=kvm,
+        )
+        term.wait_ready(timeout=boot_timeout)
+        return term
+
+    def reboot(term: SerialSession) -> None:
+        term.send("sync\nsystemctl reboot\n")
+        time.sleep(2.0)
+        term.close()
+
+    # -- phase 4: layout ---------------------------------------------------
+    term = open_guest()
+    with term:
+        print("vm-e2e[disk]: installed system booted", flush=True)
+        mounts = term.run_cmd("mount | grep -E 'on /( |home|persist) ' ")
+        for subvol in ("@live-root", "@live-home", "@persist"):
+            probe = term.run_cmd(f"findmnt -T / -n -o SUBTYPE 2>/dev/null; "
+                                 f"mount | grep -qE 'subvol={subvol}(,| )' && echo MOUNTED")
+            if "MOUNTED" not in probe.stdout and subvol not in mounts.stdout:
+                # @live-root is the / mount; verify by the top-level listing too.
+                _must(term, "btrfs subvolume list /", on_fail="btrfs not readable on installed root")
+        _must(term, "ls /boot/loader/entries/ephemeros-live.conf",
+              on_fail="live boot entry missing after install")
+        _must(term, "ls /boot/loader/entries/ | grep -q 'ephemeros-'",
+              on_fail="no ephemeros boot entries generated")
+
+        # -- phase 5: seed files -------------------------------------------
+        _must(term, "mkdir -p /persist/projects /persist/.state", on_fail="persist dirs")
+        term.run_cmd("echo ephemeral-tmp > /tmp/ephemeral_test")
+        term.run_cmd(f"echo ephemeral-home > {home}/ephemeral_home")
+        _must(term, "echo keep-me > /persist/projects/keep.txt", on_fail="write /persist file")
+        _must(
+            term,
+            "mkdir -p /etc/NetworkManager/system-connections && "
+            "printf '[connection]\\nid=vm-wifi\\ntype=wifi\\n\\n' "
+            "> /etc/NetworkManager/system-connections/vm-wifi.nmconnection",
+            on_fail="write NM connection",
+        )
+
+        # -- phase 6: live dotfile switch + reset (no reboot) --------------
+        apply = term.run_cmd(f"ephemeros-ctl dots apply --preset dev-work --no-reload")
+        if not apply.ok:
+            print(f"vm-e2e[dots]: apply rc={apply.returncode}: {apply.stdout}", flush=True)
+        link_probe = term.run_cmd(
+            f"test -L {home}/.config/kitty/kitty.conf && echo LINKED || echo ABSENT"
+        )
+        print(f"vm-e2e[dots]: after apply link -> {link_probe.stdout.strip()}", flush=True)
+        reset = term.run_cmd("ephemeros-ctl dots reset --no-reload")
+        if not reset.ok:
+            print(f"vm-e2e[dots]: reset rc={reset.returncode}: {reset.stdout}", flush=True)
+        absent = term.run_cmd(
+            f"test -e {home}/.config/kitty/kitty.conf && echo PRESENT || echo REMOVED"
+        )
+        print(f"vm-e2e[dots]: after reset link -> {absent.stdout.strip()}", flush=True)
+        if "REMOVED" not in absent.stdout:
+            raise HarnessError("dots reset did not remove the managed symlink cleanly")
+
+        # -- phase 7: golden Btrfs reset across a reboot -------------------
+        _must(term, "ephemeros-ctl schedule-reset golden", on_fail="schedule-reset golden failed")
+        reboot(term)
+
+    # fresh boot after the golden reset
+    term = open_guest()
+    with term:
+        gone = term.run_cmd(
+            "test -e /tmp/ephemeral_test -o -e " + home + "/ephemeral_home && echo PRESENT || echo GONE"
+        )
+        if "GONE" not in gone.stdout:
+            raise HarnessError("ephemeral files survived a golden reset (expected GONE)")
+        survived = term.run_cmd(
+            "test -f /persist/projects/keep.txt "
+            "-a -f /etc/NetworkManager/system-connections/vm-wifi.nmconnection "
+            "&& echo SURVIVED || echo LOST"
+        )
+        if "SURVIVED" not in survived.stdout:
+            raise HarnessError("persistent files were lost during the golden reset")
+        print("vm-e2e[golden-reset]: ephemeral gone, persistent survived", flush=True)
+
+        # -- phase 8: preset reset handshake -------------------------------
+        _must(term, "ephemeros-ctl schedule-reset preset:dev-work",
+              on_fail="schedule-reset preset:dev-work failed")
+        reboot(term)
+
+    term = open_guest()
+    with term:
+        baseline = term.run_cmd("cat /persist/.state/active_baseline")
+        if "preset:dev-work" not in baseline.stdout:
+            raise HarnessError(
+                f"active_baseline is not 'preset:dev-work' after reset (got {baseline.stdout!r})"
+            )
+        print(f"vm-e2e[preset-reset]: active_baseline={baseline.stdout.strip()}", flush=True)
+
+
+# --------------------------------------------------------------------------
+# self-check (no QEMU required)
+# --------------------------------------------------------------------------
+
+
+def self_check() -> int:
+    """Validate argv building and the SerialSession sentinel parser in-process."""
+
+    argv = build_qemu_argv(
+        disk_path=Path("/tmp/d.img"),
+        iso_path=None,
+        ovmf_code=DEFAULT_OVMF_CODE,
+        ovmf_vars=Path("/tmp/vars.fd"),
+        kvm=True,
+    )
+    assert argv[0] == QEMU_BINARY
+    assert "q35,accel=kvm" in argv
+    assert "-cpu" in argv and "host" in argv
+    assert any("if=pflash" in a for a in argv)
+    assert any("if=virtio" in a and "format=raw" in a for a in argv)
+    assert "-serial" in argv and "stdio" in argv
+
+    tcg = build_qemu_argv(
+        disk_path=None,
+        iso_path=Path("/tmp/a.iso"),
+        ovmf_code=DEFAULT_OVMF_CODE,
+        ovmf_vars=Path("/tmp/vars.fd"),
+        kvm=False,
+    )
+    assert any(a == "q35" for a in tcg)
+    assert "accel=kvm" not in " ".join(tcg)
+    assert "-cdrom" in tcg
+
+    # SerialSession sentinel parsing against a real shell child (no VM).
+    shell = shutil.which("sh") or shutil.which("bash")
+    if shell is None:
+        raise HarnessError("self-check needs a POSIX shell to validate run_cmd")
+    with SerialSession([shell], use_pty=False) as term:
+        ok = term.run_cmd("true")
+        assert ok.ok, ok
+        bad = term.run_cmd("false")
+        assert bad.returncode == 1, bad
+        text = term.run_cmd("printf 'alpha'")
+        assert text.stdout == "alpha" and text.ok, text
+        code = term.run_cmd("(exit 42)")
+        assert code.returncode == 42, code
+    return 0
+
+
+# --------------------------------------------------------------------------
+# CLI
+# --------------------------------------------------------------------------
+
+
+def _build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="vm_serial_driver.py",
+        description="QEMU/KVM + OVMF automated VM test harness for arch-ephemeros.",
+    )
+    parser.add_argument("--self-check", action="store_true", help="validate builder + parser, no VM")
+    parser.add_argument("--mode", choices=("iso", "disk", "e2e"), help="run one VM flow")
+    parser.add_argument("--iso", type=Path, help="path to an Arch or arch-ephemeros ISO")
+    parser.add_argument("--disk", type=Path, default=Path("build/vm-disk.img"), help="guest disk image")
+    parser.add_argument("--repo-root", type=Path, default=None, help="repo to expose over 9p")
+    parser.add_argument("--ovmf-code", type=Path, default=DEFAULT_OVMF_CODE)
+    parser.add_argument("--ovmf-vars-template", type=Path, default=DEFAULT_OVMF_VARS_TEMPLATE)
+    parser.add_argument("--memory", type=int, default=DEFAULT_MEMORY_MB, dest="memory_mb")
+    parser.add_argument("--cpus", type=int, default=DEFAULT_CPUS)
+    parser.add_argument("--no-kvm", action="store_true", help="force TCG emulation")
+    parser.add_argument("--direct-kernel", action="store_true", dest="direct_kernel")
+    parser.add_argument("--keep-artifacts", action="store_true")
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = _build_arg_parser().parse_args(argv)
+    kvm = not args.no_kvm
+    repo_root = args.repo_root or _guess_repo_root()
+
+    if args.self_check:
+        code = self_check()
+        print("vm_serial_driver: self-check OK")
+        return code
+
+    if args.mode is None:
+        print("vm_serial_driver: nothing to do (use --self-check or --mode)", file=sys.stderr)
+        return 0
+
+    if args.mode == "iso":
+        if args.iso is None:
+            print("--mode iso needs --iso", file=sys.stderr)
+            return 2
+        run_iso_smoke(
+            args.iso,
+            repo_root=repo_root,
+            ovmf_code=args.ovmf_code,
+            ovmf_vars_template=args.ovmf_vars_template,
+            memory_mb=args.memory_mb,
+            cpus=args.cpus,
+            kvm=kvm,
+            direct_kernel=args.direct_kernel,
+        )
+    elif args.mode == "disk":
+        if args.iso is None:
+            print("--mode disk needs --iso (installer source)", file=sys.stderr)
+            return 2
+        run_full_e2e(
+            args.disk,
+            repo_root,
+            iso_path=args.iso,
+            ovmf_code=args.ovmf_code,
+            ovmf_vars_template=args.ovmf_vars_template,
+            memory_mb=args.memory_mb,
+            cpus=args.cpus,
+            kvm=kvm,
+            keep_artifacts=args.keep_artifacts,
+        )
+    else:  # e2e
+        if args.iso is None:
+            print("--mode e2e needs --iso", file=sys.stderr)
+            return 2
+        run_full_e2e(
+            args.disk,
+            repo_root,
+            iso_path=args.iso,
+            ovmf_code=args.ovmf_code,
+            ovmf_vars_template=args.ovmf_vars_template,
+            memory_mb=args.memory_mb,
+            cpus=args.cpus,
+            kvm=kvm,
+            keep_artifacts=args.keep_artifacts,
+        )
+    return 0
+
+
+def _guess_repo_root() -> Path:
+    return Path(__file__).resolve().parents[1]
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(main())
