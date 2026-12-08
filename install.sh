@@ -181,13 +181,13 @@ if [[ "$(id -u)" -eq 0 ]] || (( DRY_RUN )); then
     if (( DRY_RUN )); then
       run mkdir -p /boot/grub/themes/ephemeros-unified
       run /usr/bin/sh -c \
-        "cp -a '$GRUB_THEME_SRC/.' /boot/grub/themes/ephemeros-unified/ && chmod 644 /boot/grub/themes/ephemeros-unified/*"
+        "cp -r '$GRUB_THEME_SRC/.' /boot/grub/themes/ephemeros-unified/"
       [[ -d /boot/grub ]] ||
         say "note: /boot/grub is not present on this host; the plan targets it once GRUB is installed"
     elif [[ -d /boot/grub ]]; then
       run mkdir -p /boot/grub/themes/ephemeros-unified
       run /usr/bin/sh -c \
-        "cp -a '$GRUB_THEME_SRC/.' /boot/grub/themes/ephemeros-unified/ && chmod 644 /boot/grub/themes/ephemeros-unified/*"
+        "cp -r '$GRUB_THEME_SRC/.' /boot/grub/themes/ephemeros-unified/"
     else
       say "note: /boot/grub not present; skipping GRUB theme assets (bootstrap.sh installs them)"
     fi

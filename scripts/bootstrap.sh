@@ -318,7 +318,7 @@ chrun install -Dm644 /opt/arch-ephemeros/system/polkit/org.ephemeros.ctl.policy 
 chrun install -Dm644 /opt/arch-ephemeros/system/desktop/ephemeros-ui.desktop /usr/share/applications/ephemeros-ui.desktop
 chrun install -Dm644 /opt/arch-ephemeros/system/xdg/ephemeros-tutorial.desktop /etc/xdg/autostart/ephemeros-tutorial.desktop
 chrun install -Dm644 /opt/arch-ephemeros/system/sddm/10-ephemeros.conf /etc/sddm.conf.d/10-ephemeros.conf
-chrun /usr/bin/sh -c "mkdir -p /boot/grub/themes/ephemeros-unified && cp -a /opt/arch-ephemeros/system/grub/themes/ephemeros-unified/. /boot/grub/themes/ephemeros-unified/ && chmod -R a+rX /boot/grub/themes/ephemeros-unified"
+chrun /usr/bin/sh -c "mkdir -p /boot/grub/themes/ephemeros-unified && cp -r /opt/arch-ephemeros/system/grub/themes/ephemeros-unified/. /boot/grub/themes/ephemeros-unified/"
 chrun /usr/bin/sh -c 'for u in /opt/arch-ephemeros/system/systemd/*.service /opt/arch-ephemeros/system/systemd/*.timer; do [ "${u##*/}" = "ephemeros-initrd-reset.service" ] || install -Dm644 "$u" "/etc/systemd/system/${u##*/}"; done'
 
 # ------------------------------------------------------- mkinitcpio hook ----
