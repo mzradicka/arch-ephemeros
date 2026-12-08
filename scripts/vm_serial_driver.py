@@ -766,6 +766,14 @@ def _phase_install(**ctx: object) -> None:
             raise HarnessError(f"failed to mount /mnt_repo from 9p share: {share.stdout}")
         _must(term, "test -x /mnt_repo/scripts/bootstrap.sh", on_fail="bootstrap.sh not shared")
         _must(term, "test -b /dev/vda", on_fail="16G virtio disk /dev/vda not present")
+        term.run_cmd(
+            "systemctl stop reflector.service 2>/dev/null || true; "
+            "printf 'Server = https://geo.mirror.pkgbuild.com/$repo/os/$arch\\n"
+            "Server = https://mirror.rackspace.com/archlinux/$repo/os/$arch\\n' > /tmp/ephemeros-ml && "
+            "cat /etc/pacman.d/mirrorlist >> /tmp/ephemeros-ml && "
+            "mv /tmp/ephemeros-ml /etc/pacman.d/mirrorlist",
+            timeout=30.0,
+        )
 
         password = str(ctx.get("password") or "")
         bootstrap = (
