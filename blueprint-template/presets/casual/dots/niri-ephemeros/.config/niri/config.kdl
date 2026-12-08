@@ -6,6 +6,11 @@ spawn-at-startup "waybar"
 spawn-at-startup "swaync"
 spawn-at-startup "bash" "-c" "if command -v awww-daemon >/dev/null 2>&1; then exec awww-daemon; elif command -v swww-daemon >/dev/null 2>&1; then exec swww-daemon; fi"
 spawn-at-startup "bash" "-c" "if [ -f \"$HOME/.config/ephemeros-dots/wallpaper.png\" ]; then wb=awww; command -v awww >/dev/null 2>&1 || wb=swww; command -v \"$wb\" >/dev/null 2>&1 || exit 0; for _ in 1 2 3 4 5; do \"$wb\" query >/dev/null 2>&1 && break; sleep 0.3; done; \"$wb\" img \"$HOME/.config/ephemeros-dots/wallpaper.png\" --transition-type none; fi"
+spawn-at-startup "sh" "-c" "if command -v ephemeros-ui >/dev/null 2>&1; then ephemeros-ui --tutorial-autostart; fi"
+
+environment {
+    QT_QPA_PLATFORM "wayland;xcb"
+}
 
 input {
     keyboard {

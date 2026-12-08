@@ -13,14 +13,16 @@ local mainMod = "SUPER"
 
 hl.env("XCURSOR_SIZE", "24")
 hl.env("HYPRCURSOR_SIZE", "24")
+hl.env("QT_QPA_PLATFORM", "wayland;xcb")
 
 hl.on("hyprland.start", function ()
     hl.exec_cmd("waybar")
     hl.exec_cmd("swaync")
     hl.exec_cmd("if command -v awww-daemon >/dev/null 2>&1; then exec awww-daemon; elif command -v swww-daemon >/dev/null 2>&1; then exec swww-daemon; fi")
     hl.exec_cmd("if [ -f \"$HOME/.config/ephemeros-dots/wallpaper.png\" ]; then wb=awww; command -v awww >/dev/null 2>&1 || wb=swww; command -v \"$wb\" >/dev/null 2>&1 || exit 0; for _ in 1 2 3 4 5; do \"$wb\" query >/dev/null 2>&1 && break; sleep 0.3; done; \"$wb\" img \"$HOME/.config/ephemeros-dots/wallpaper.png\" --transition-type none; fi")
-    hl.exec_cmd("dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP")
+    hl.exec_cmd("dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP QT_QPA_PLATFORM")
     hl.exec_cmd("systemctl --user start hyprpolkitagent")
+    hl.exec_cmd("if command -v ephemeros-ui >/dev/null 2>&1; then ephemeros-ui --tutorial-autostart; fi")
 end)
 
 hl.config({
@@ -75,18 +77,18 @@ hl.config({
 -- Lucid animation curve + per-element animation tuning
 hl.curve("ephemeros", {
     type   = "bezier",
-    points = { 0.05, 0.9, 0.1, 1.05 },
+    points = { { 0.05, 0.9 }, { 0.1, 1.05 } },
 })
 
-hl.animation("windows", { duration = 1, curve = "ephemeros", style = "slide" })
-hl.animation("layers",  { duration = 1, curve = "ephemeros", style = "fade" })
-hl.animation("border",  { duration = 1, curve = "ephemeros" })
-hl.animation("fade",    { duration = 1, curve = "ephemeros" })
+hl.animation({ leaf = "windows", enabled = true, speed = 4, bezier = "ephemeros", style = "slide" })
+hl.animation({ leaf = "layers",  enabled = true, speed = 4, bezier = "ephemeros", style = "fade" })
+hl.animation({ leaf = "border",  enabled = true, speed = 5, bezier = "ephemeros" })
+hl.animation({ leaf = "fade",    enabled = true, speed = 4, bezier = "ephemeros" })
 
 -- Layer-shell frosted glass
-hl.layer_rule({ namespace = "waybar", blur = true, xray = false })
-hl.layer_rule({ namespace = "swaync-notification-window", blur = true })
-hl.layer_rule({ namespace = "swaync-control-center", blur = true })
+hl.layer_rule({ match = { namespace = "waybar" }, blur = true, xray = false })
+hl.layer_rule({ match = { namespace = "swaync-notification-window" }, blur = true })
+hl.layer_rule({ match = { namespace = "swaync-control-center" }, blur = true })
 
 -- Keybinds from the ephemeros-dots config
 hl.bind("SUPER + Return", hl.dsp.exec_cmd("kitty"))
