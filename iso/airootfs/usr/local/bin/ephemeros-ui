@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# ephemeros-ui -- live ISO wrapper for the PySide6 Control Center.
+REPO="${EPHEMEROS_REPO_DIR:-/opt/arch-ephemeros}"
+if [[ -x "$REPO/.venv/bin/ephemeros-ui" ]]; then
+  exec "$REPO/.venv/bin/ephemeros-ui" "$@"
+fi
+export PYTHONPATH="$REPO/src${PYTHONPATH:+:$PYTHONPATH}"
+exec python3 -m ephemeros.gui "$@"

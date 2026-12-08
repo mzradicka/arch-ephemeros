@@ -1,18 +1,26 @@
 
  ========================================================================
-  Arch Ephemeros Live & Installer ISO (v0.2.0)
+  Arch Ephemeros Live & Installer ISO (v0.3.0)
  ========================================================================
 
   This session is fully ephemeral -- everything outside the target disk
   is discarded on reboot.
 
-  Install the ephemeral Arch system to disk (GRUB + SDDM by default):
+  Graphical installer (Wayland/labwc, starts automatically on the
+  physical tty1 console with a GPU; boot with ephemeros.nogui=1 to skip):
+
+      # ephemeros-live-gui          -> labwc session
+      # ephemeros-installer         -> the wizard on its own
+
+  Command-line installer to disk (GRUB + SDDM + casual preset by default):
 
       # ephemeros-live-setup --disk /dev/vda --preset casual
 
   (wrapper around /opt/arch-ephemeros/scripts/bootstrap.sh;
    run `ephemeros-live-setup --help` for flags, `--dry-run` for a plan;
-   `--bootloader systemd-boot` / `--bootloader limine` still work)
+   `--bootloader systemd-boot` / `--bootloader limine` still work;
+   v0.3.0 adds `--locale`, `--keymap`, `--timezone`, `--palette`,
+   `--sddm-theme` and `--grub-mode`)
 
   Manage or inspect an installed ephemeros system:
 
@@ -20,7 +28,7 @@
 
   Tools preinstalled: parted, gdisk, mkfs.btrfs, btrfs-progs, dosfstools,
   arch-install-scripts (pacstrap/arch-chroot), grub, efibootmgr, git,
-  github-cli, python.
+  github-cli, python + PySide6 (qt6-wayland), labwc, foot.
   Networking: NetworkManager is running -- use `nmcli` or `nmtui`.
 
  ========================================================================

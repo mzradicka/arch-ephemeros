@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# ephemeros-ctl -- live ISO wrapper for the bundled repo CLI.
+# Prefers the installed venv (dev hosts / re-installed images), falls back to
+# the plain source tree at /opt/arch-ephemeros/src that build-iso.sh injects.
+REPO="${EPHEMEROS_REPO_DIR:-/opt/arch-ephemeros}"
+if [[ -x "$REPO/.venv/bin/ephemeros-ctl" ]]; then
+  exec "$REPO/.venv/bin/ephemeros-ctl" "$@"
+fi
+export PYTHONPATH="$REPO/src${PYTHONPATH:+:$PYTHONPATH}"
+exec python3 -m ephemeros.cli "$@"

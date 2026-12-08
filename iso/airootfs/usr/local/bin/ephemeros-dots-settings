@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# ephemeros-dots-settings -- live ISO wrapper for the dots settings editor.
+DOTS="${EPHEMEROS_DOTS_DIR:-/opt/ephemeros-dots}"
+if [[ -x "$DOTS/.venv/bin/ephemeros-dots-settings" ]]; then
+  exec "$DOTS/.venv/bin/ephemeros-dots-settings" "$@"
+fi
+if [[ ! -d "$DOTS/src" ]]; then
+  echo "ephemeros-dots-settings: error: ephemeros-dots not bundled at $DOTS" >&2
+  exit 1
+fi
+export PYTHONPATH="$DOTS/src${PYTHONPATH:+:$PYTHONPATH}"
+exec python3 -m ephemeros_dots.settings_gui "$@"

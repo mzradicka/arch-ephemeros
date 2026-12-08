@@ -21,9 +21,14 @@ Options:
 Defaults applied unless overridden by passed-through flags:
   --user arch  --hostname ephemeros  --bootloader grub
 
+bootstrap.sh v0.3.0 flags also pass straight through:
+  --locale, --keymap, --timezone, --palette, --sddm-theme, --grub-mode
+
 Examples:
   ephemeros-live-setup --disk /dev/vda
   ephemeros-live-setup --disk /dev/vda --preset casual --unattended
+  ephemeros-live-setup --disk /dev/vda --locale cs_CZ.UTF-8 --keymap cz-qwertz \
+    --timezone Europe/Prague --palette nordic-frost --sddm-theme astronaut
 EOF
 }
 

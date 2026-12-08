@@ -1,6 +1,7 @@
 # Minimal plain Arch live environment for the ephemeral installer ISO.
-# No vendor repositories, no desktop bloat: the live session only needs
-# partitioning, btrfs, pacstrap and the bundled repo tooling.
+# No vendor repositories: the live session needs partitioning, btrfs,
+# pacstrap, the bundled repo tooling and a tiny labwc Wayland session for
+# the graphical installer (ephemeros-live-gui -> ephemeros-installer).
 base
 linux
 linux-firmware
@@ -16,6 +17,20 @@ github-cli
 python
 python-yaml
 python-pip
+python-setuptools
+python-wheel
+# Live Wayland graphical installer session.
+labwc
+foot
+pyside6
+qt6-wayland
+mesa
+seatd
+xkeyboard-config
+wl-clipboard
+polkit
+ttf-jetbrains-mono-nerd
+ttf-dejavu
 syslinux
 edk2-shell
 grub

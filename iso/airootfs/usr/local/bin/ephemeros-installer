@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# ephemeros-installer -- live ISO wrapper for the PySide6 installer wizard.
+REPO="${EPHEMEROS_REPO_DIR:-/opt/arch-ephemeros}"
+if [[ -x "$REPO/.venv/bin/ephemeros-installer" ]]; then
+  exec "$REPO/.venv/bin/ephemeros-installer" "$@"
+fi
+# Outside a compositor (e.g. launched from the serial console) degrade to
+# the TUI installer rather than dying inside Qt.
+if [[ -z "${WAYLAND_DISPLAY:-}${WAYLAND_SOCKET:-}${DISPLAY:-}" ]]; then
+  echo "ephemeros-installer: no Wayland/X11 session found -- falling back to ephemeros-live-setup." >&2
+  exec /usr/local/bin/ephemeros-live-setup "$@"
+fi
+export PYTHONPATH="$REPO/src${PYTHONPATH:+:$PYTHONPATH}"
+exec python3 -m ephemeros.installer_gui "$@"

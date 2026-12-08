@@ -1,0 +1,7 @@
+#!/usr/bin/sh
+# labwc autostart for the Arch Ephemeros live installer session.
+# A terminal sits behind the installer so the log and the shell stay
+# reachable while the wizard runs.
+foot >/dev/null 2>&1 &
+sleep 1
+ephemeros-installer >/dev/null 2>&1 &

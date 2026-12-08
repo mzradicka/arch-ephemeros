@@ -6,7 +6,8 @@
 # Idempotently places the repo at <prefix> (or installs straight from the
 # checkout it was run from), builds a venv at <prefix>/.venv with
 # --system-site-packages, installs the package (plus the [gui] extra with
-# --with-gui), symlinks ephemeros-ctl / ephemeros-ui into a bin directory and,
+# --with-gui), symlinks ephemeros-ctl / ephemeros-ui / ephemeros-installer into
+# a bin directory and,
 # when running as root, drops the polkit rule, desktop entries (app + tutorial
 # autostart), the SDDM drop-in, the GRUB theme assets and the systemd
 # units/timers into their system locations. --dry-run prints the plan
@@ -32,7 +33,8 @@ Options:
   --ref <branch/tag>  Branch or tag to install (default: main).
   --prefix <dir>      Install root, venv lives at <dir>/.venv
                       (default: /opt/arch-ephemeros).
-  --bin-dir <dir>     Directory for the ephemeros-ctl / ephemeros-ui symlinks
+  --bin-dir <dir>     Directory for the ephemeros-ctl / ephemeros-ui /
+                      ephemeros-installer symlinks
                       (default: /usr/local/bin as root, ~/.local/bin otherwise).
   --with-gui          Also install the PySide6 extra (.[gui]).
   --bootstrap         Hand off to scripts/bootstrap.sh after installing.
@@ -158,6 +160,7 @@ fi
 run mkdir -p "$BIN_DIR"
 run ln -sfn "$VENV_DIR/bin/ephemeros-ctl" "$BIN_DIR/ephemeros-ctl"
 run ln -sfn "$VENV_DIR/bin/ephemeros-ui" "$BIN_DIR/ephemeros-ui"
+run ln -sfn "$VENV_DIR/bin/ephemeros-installer" "$BIN_DIR/ephemeros-installer"
 
 # --------------------------------------------------- root-only system files -
 
@@ -205,6 +208,22 @@ if [[ "$(id -u)" -eq 0 ]] || (( DRY_RUN )); then
   run install -Dm644 "$SOURCE_DIR/system/mkinitcpio/install/ephemeros" /etc/initcpio/install/ephemeros
   run install -Dm755 "$SOURCE_DIR/system/mkinitcpio/hooks/ephemeros" /etc/initcpio/hooks/ephemeros
   run install -Dm755 "$SOURCE_DIR/system/mkinitcpio/ephemeros-initrd-reset" /usr/bin/ephemeros-initrd-reset
+  # Shared blueprint location used by the CLI/GUI even before @persist is
+  # mounted (bootstrap.sh points it at /persist/blueprint during install).
+  run /usr/bin/sh -c "mkdir -p /etc/ephemeros && { [ -e /etc/ephemeros/blueprint ] || [ -L /etc/ephemeros/blueprint ] || ln -sfn /persist/blueprint /etc/ephemeros/blueprint; }"
+  # ephemeros-dots sibling checkout: bundle it so ephemeros-dotsctl and
+  # ephemeros-dots-settings are immediately usable on this host.
+  DOTS_SIBLING="$(dirname -- "$SOURCE_DIR")/ephemeros-dots"
+  if [[ -f "$DOTS_SIBLING/pyproject.toml" ]]; then
+    say "sibling ephemeros-dots checkout found: $DOTS_SIBLING"
+    run mkdir -p /opt/ephemeros-dots
+    run /usr/bin/sh -c "cp -a '$DOTS_SIBLING/.' /opt/ephemeros-dots/ && rm -rf /opt/ephemeros-dots/.git"
+    run "$VENV_DIR/bin/pip" install --no-build-isolation --no-deps /opt/ephemeros-dots
+    run ln -sfn "$VENV_DIR/bin/ephemeros-dotsctl" "$BIN_DIR/ephemeros-dotsctl"
+    run ln -sfn "$VENV_DIR/bin/ephemeros-dots-settings" "$BIN_DIR/ephemeros-dots-settings"
+  else
+    say "no sibling ephemeros-dots checkout; install https://github.com/mzradicka/ephemeros-dots for the dots editor"
+  fi
   run systemctl daemon-reload
   run systemctl enable ephemeros-persist-prepare.service ephemeros-updater.timer
 else

@@ -126,6 +126,12 @@ class BootstrapScriptTests(unittest.TestCase):
             "--auto-reset",
             "--unattended",
             "--dry-run",
+            "--locale",
+            "--keymap",
+            "--timezone",
+            "--palette",
+            "--sddm-theme",
+            "--grub-mode",
         ):
             self.assertIn(flag, result.stdout)
 
@@ -256,3 +262,113 @@ class BootstrapScriptTests(unittest.TestCase):
         result = run_bash("scripts/bootstrap.sh", "--unattended")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("--disk", result.stderr)
+
+
+class BootstrapV030Tests(unittest.TestCase):
+    """v0.3.0 contract: locale/keymap/timezone/theming flags + dots + perms."""
+
+    DRY_BASE = ("scripts/bootstrap.sh", "--dry-run", "--unattended", "--disk", "/dev/vda")
+
+    def dry(self, *extra: str) -> str:
+        result = run_bash(*self.DRY_BASE, *extra)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout
+
+    def test_dry_run_applies_locale_keymap_timezone(self) -> None:
+        out = self.dry(
+            "--locale", "cs_CZ.UTF-8",
+            "--keymap", "cz-qwertz",
+            "--timezone", "Europe/Prague",
+        )
+        self.assertIn("locale=cs_CZ.UTF-8", out)
+        self.assertIn("keymap=cz-qwertz", out)
+        self.assertIn("timezone=Europe/Prague", out)
+        self.assertIn("LANG=cs_CZ.UTF-8", out)
+        self.assertIn("KEYMAP=cz-qwertz", out)
+        self.assertIn("/usr/share/zoneinfo/Europe/Prague", out)
+        self.assertIn("locale-gen", out)
+
+    def test_dry_run_defaults_stay_v020_compatible(self) -> None:
+        out = self.dry()
+        self.assertIn("LANG=en_US.UTF-8", out)
+        self.assertIn("KEYMAP=us", out)
+        self.assertIn("/usr/share/zoneinfo/UTC", out)
+        self.assertIn("palette=nordic-frost", out)
+        self.assertIn("grub_mode=preset-sync", out)
+
+    def test_dry_run_theming_flags_flow_to_ctl(self) -> None:
+        out = self.dry(
+            "--palette", "terracotta-warm",
+            "--sddm-theme", "qylock",
+            "--grub-mode", "unified",
+            "--bootloader", "grub",
+        )
+        self.assertIn(
+            "bootloader theme --mode unified --preset casual --no-mkconfig "
+            "--theme terracotta-warm",
+            out,
+        )
+        self.assertIn("sddm switch qylock", out)
+        for sddm_t in ("astronaut", "qylock", "silent"):
+            self.assertIn(f"sddm install {sddm_t}", out)
+
+    def test_no_external_anime_grub_clone_and_wallpaper_rendered(self) -> None:
+        out = self.dry("--bootloader", "grub")
+        self.assertNotIn("xandemon", out)
+        self.assertIn("render_wallpaper_png", out)
+        self.assertIn("/usr/share/backgrounds/ephemeros-wallpaper.png", out)
+        self.assertIn("EPHEMEROS_PALETTE=nordic-frost", out)
+
+    def test_dry_run_installs_bundled_ephemeros_dots(self) -> None:
+        out = self.dry()
+        self.assertIn("/opt/ephemeros-dots", out)
+        self.assertIn("ephemeros-dotsctl", out)
+        self.assertIn("ephemeros-dots-settings", out)
+        self.assertIn("python3 -m venv --system-site-packages /opt/ephemeros-dots/.venv", out)
+        self.assertIn("mzradicka/ephemeros-dots.git", (BOOTSTRAP_SH).read_text(encoding="utf-8"))
+
+    def test_dry_run_blueprint_link_and_shared_permissions(self) -> None:
+        out = self.dry()
+        self.assertIn("ln -sfn /persist/blueprint /mnt/etc/ephemeros/blueprint", out)
+        self.assertIn("chown -R", out)
+        self.assertIn("chmod 2775 /persist/state /persist/state/dots /persist/blueprint", out)
+        self.assertIn("chmod 600 /persist/.state/account.yaml", out)
+
+    def test_dry_run_focus_niri_aliases_work_baseline(self) -> None:
+        out = self.dry()
+        self.assertIn("focus-niri", out)
+        self.assertIn("@presets/work-{root,home}", out)
+
+    def test_invalid_theming_and_region_flags_exit_nonzero(self) -> None:
+        for flag, value in (
+            ("--locale", "not a locale"),
+            ("--keymap", "US!"),
+            ("--timezone", "/etc/passwd"),
+            ("--palette", "catppuccin"),
+            ("--sddm-theme", "tokyo-ghoul"),
+            ("--grub-mode", "chaotic"),
+        ):
+            result = run_bash(*self.DRY_BASE, flag, value)
+            self.assertNotEqual(result.returncode, 0, f"{flag} {value} must fail")
+            self.assertIn(flag, result.stderr)
+
+
+class InstallScriptV030Tests(unittest.TestCase):
+    def test_dry_run_links_installer_entrypoint(self) -> None:
+        result = run_bash("install.sh", "--dry-run")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("ephemeros-installer", result.stdout)
+        self.assertIn("ln -sfn", result.stdout)
+
+    def test_dry_run_plans_blueprint_link_and_dots(self) -> None:
+        result = run_bash("install.sh", "--dry-run")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        out = result.stdout
+        self.assertIn("/etc/ephemeros/blueprint", out)
+        self.assertIn("/persist/blueprint", out)
+        self.assertIn("ephemeros-dots", out)
+
+    def test_dry_run_custom_bin_dir_links_installer_too(self) -> None:
+        result = run_bash("install.sh", "--dry-run", "--bin-dir", "/usr/local/sbin")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("/usr/local/sbin/ephemeros-installer", result.stdout)

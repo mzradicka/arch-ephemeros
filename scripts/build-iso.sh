@@ -15,8 +15,11 @@ RELENG_DIR="/usr/share/archiso/configs/releng"
 MODE="build"
 OUT_DIR="build"
 WORK_DIR="work/iso"
-VERSION="0.2.0"
+VERSION="0.3.0"
 SERIAL_CONSOLE="console=ttyS0,115200"
+# Sibling ephemeros-dots checkout bundled into the live system so the dots
+# editor works offline; override with EPHEMEROS_DOTS_DIR=...
+DOTS_DIR="${EPHEMEROS_DOTS_DIR:-$REPO_ROOT/../ephemeros-dots}"
 
 usage() {
   cat <<'EOF'
@@ -28,10 +31,12 @@ Options:
                     installation required.
   --out <dir>       Output directory for the built ISO (default: build/).
   --work <dir>      mkarchiso work directory (default: work/iso).
-  --version <ver>   ISO version stamped into profiledef.sh (default: 0.2.0).
+  --version <ver>   ISO version stamped into profiledef.sh (default: 0.3.0).
   -h, --help        Show this help and exit.
 
 Full builds require root and the `archiso` package (mkarchiso).
+The sibling ephemeros-dots checkout (EPHEMEROS_DOTS_DIR, default
+../ephemeros-dots) is bundled into airootfs/opt/ephemeros-dots when present.
 EOF
 }
 
@@ -48,19 +53,48 @@ check_profile() {
     "packages.x86_64"
     "pacman.conf"
     "airootfs/etc/motd"
+    "airootfs/root/.bash_profile"
+    "airootfs/etc/labwc/autostart"
+    "airootfs/etc/labwc/rc.xml"
     "airootfs/etc/systemd/system/getty@tty1.service.d/autologin.conf"
     "airootfs/usr/local/bin/ephemeros-live-setup"
+    "airootfs/usr/local/bin/ephemeros-live-gui"
+    "airootfs/usr/local/bin/ephemeros-ctl"
+    "airootfs/usr/local/bin/ephemeros-ui"
+    "airootfs/usr/local/bin/ephemeros-installer"
+    "airootfs/usr/local/bin/ephemeros-dotsctl"
+    "airootfs/usr/local/bin/ephemeros-dots-settings"
   )
   local f
   for f in "${required[@]}"; do
     [[ -f "$PROFILE_DIR/$f" ]] || err "missing profile file: iso/$f"
   done
+  for f in airootfs/usr/local/bin/ephemeros-live-setup \
+    airootfs/usr/local/bin/ephemeros-live-gui \
+    airootfs/usr/local/bin/ephemeros-ctl \
+    airootfs/usr/local/bin/ephemeros-ui \
+    airootfs/usr/local/bin/ephemeros-installer \
+    airootfs/usr/local/bin/ephemeros-dotsctl \
+    airootfs/usr/local/bin/ephemeros-dots-settings \
+    airootfs/etc/labwc/autostart; do
+    [[ -x "$PROFILE_DIR/$f" ]] || err "iso/$f is not executable"
+  done
 
-  # Shell syntax (builder itself, profiledef, live launcher).
+  # Shell syntax (builder itself, profiledef, live launcher + wrappers).
   bash -n "$SCRIPT_PATH" || err "syntax error in scripts/build-iso.sh"
   bash -n "$PROFILE_DIR/profiledef.sh" || err "syntax error in iso/profiledef.sh"
-  bash -n "${PROFILE_DIR}/airootfs/usr/local/bin/ephemeros-live-setup" ||
-    err "syntax error in iso/airootfs/usr/local/bin/ephemeros-live-setup"
+  bash -n "$PROFILE_DIR/airootfs/root/.bash_profile" ||
+    err "syntax error in iso/airootfs/root/.bash_profile"
+  for f in airootfs/usr/local/bin/ephemeros-live-setup \
+    airootfs/usr/local/bin/ephemeros-live-gui \
+    airootfs/usr/local/bin/ephemeros-ctl \
+    airootfs/usr/local/bin/ephemeros-ui \
+    airootfs/usr/local/bin/ephemeros-installer \
+    airootfs/usr/local/bin/ephemeros-dotsctl \
+    airootfs/usr/local/bin/ephemeros-dots-settings \
+    airootfs/etc/labwc/autostart; do
+    bash -n "$PROFILE_DIR/$f" || err "syntax error in iso/$f"
+  done
   [[ -x "$PROFILE_DIR/airootfs/usr/local/bin/ephemeros-live-setup" ]] ||
     err "iso/airootfs/usr/local/bin/ephemeros-live-setup is not executable"
 
@@ -82,6 +116,8 @@ check_profile() {
     [[ " ${bootmodes[*]} " == *" bios.syslinux.mbr "* ]]
     [[ " ${bootmodes[*]} " == *" uefi-x64.systemd-boot.esp "* ]]
     [[ "${file_permissions[/usr/local/bin/ephemeros-live-setup]:-}" == "0:0:755" ]]
+    [[ "${file_permissions[/usr/local/bin/ephemeros-live-gui]:-}" == "0:0:755" ]]
+    [[ "${file_permissions[/usr/local/bin/ephemeros-installer]:-}" == "0:0:755" ]]
   ) || err "iso/profiledef.sh violates the arch-ephemeros profile contract"
 
   # packages.x86_64: non-empty, minimal plain Arch, zero vendor bloat.
@@ -92,7 +128,9 @@ check_profile() {
     err "iso/packages.x86_64 must stay on plain Arch (CachyOS reference found)"
   fi
   for pkg in base linux linux-firmware btrfs-progs dosfstools arch-install-scripts \
-    networkmanager git github-cli python python-yaml mkinitcpio grub efibootmgr; do
+    networkmanager git github-cli python python-yaml mkinitcpio grub efibootmgr \
+    labwc foot pyside6 qt6-wayland mesa seatd polkit xkeyboard-config wl-clipboard \
+    ttf-jetbrains-mono-nerd ttf-dejavu python-setuptools python-wheel; do
     grep -qxF "$pkg" "$PROFILE_DIR/packages.x86_64" ||
       err "iso/packages.x86_64 missing required package: $pkg"
   done
@@ -113,9 +151,21 @@ check_profile() {
     err "iso/airootfs/etc/motd must mention ephemeros-live-setup"
   grep -q 'ephemeros-ctl' "$PROFILE_DIR/airootfs/etc/motd" ||
     err "iso/airootfs/etc/motd must mention ephemeros-ctl"
+  grep -q 'ephemeros-live-gui' "$PROFILE_DIR/airootfs/etc/motd" ||
+    err "iso/airootfs/etc/motd must mention ephemeros-live-gui"
   grep -qF -- '--autologin root' \
     "$PROFILE_DIR/airootfs/etc/systemd/system/getty@tty1.service.d/autologin.conf" ||
     err "autologin.conf must configure tty1 root autologin"
+  # The Wayland autostart must stay strictly on tty1 (serial e2e console
+  # on ttyS0 has to remain a plain root bash) with nogui + respawn guards.
+  grep -q '"/dev/tty1"' "$PROFILE_DIR/airootfs/root/.bash_profile" ||
+    err "root/.bash_profile must gate the live GUI on /dev/tty1"
+  grep -q 'ephemeros.nogui=1' "$PROFILE_DIR/airootfs/root/.bash_profile" ||
+    err "root/.bash_profile must honour ephemeros.nogui=1"
+  grep -q '/run/ephemeros-gui-started' "$PROFILE_DIR/airootfs/root/.bash_profile" ||
+    err "root/.bash_profile must guard against respawn loops via /run/ephemeros-gui-started"
+  grep -q 'ephemeros-installer' "$PROFILE_DIR/airootfs/etc/labwc/autostart" ||
+    err "etc/labwc/autostart must launch ephemeros-installer"
 
   scan_secrets
 }
@@ -170,6 +220,19 @@ build_iso() {
     -cf - . | tar -C "$inject" -xf -
   chmod 755 "$inject/install.sh" 2>/dev/null || true
   find "$inject/scripts" -maxdepth 1 -name '*.sh' -exec chmod 755 {} + 2>/dev/null || true
+
+  if [[ -d "$DOTS_DIR/src" ]]; then
+    echo "==> Bundling ephemeros-dots from $DOTS_DIR into airootfs/opt/ephemeros-dots"
+    local dots_inject="$staging/airootfs/opt/ephemeros-dots"
+    mkdir -p "$dots_inject"
+    tar -C "$DOTS_DIR" \
+      --exclude='./.git' --exclude='__pycache__' --exclude='*.pyc' --exclude='.venv' \
+      --exclude='./build' --exclude='./work' --exclude='./releases' --exclude='./latest' \
+      -cf - . | tar -C "$dots_inject" -xf -
+    chmod 755 "$dots_inject/install.sh" 2>/dev/null || true
+  else
+    echo "==> No sibling ephemeros-dots checkout ($DOTS_DIR); the target clones it from GitHub instead"
+  fi
 
   echo "==> Appending $SERIAL_CONSOLE to loader/syslinux configs (headless QEMU)"
   local conf

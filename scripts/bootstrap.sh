@@ -3,14 +3,16 @@
 #
 # Partitions <disk> (512MiB FAT32 ESP + remaining Btrfs), creates the
 # @golden-root / @golden-home / @presets / @persist subvolume layout, pacstraps
-# a plain Arch desktop base from the blueprint (v0.2.0 defaults: GRUB
-# bootloader, SDDM greeter, casual preset), installs arch-ephemeros into
-# /opt/arch-ephemeros inside the target, wires the mkinitcpio ephemeros hook,
+# a plain Arch desktop base from the blueprint (v0.3.0 defaults: GRUB
+# bootloader, SDDM greeter, casual preset, nordic-frost palette), installs
+# arch-ephemeros into /opt/arch-ephemeros plus ephemeros-dots into
+# /opt/ephemeros-dots inside the target, wires the mkinitcpio ephemeros hook,
 # installs the bootloader, generates @persist mount units and boot entries via
-# ephemeros-ctl, and snapshots the golden pair into @live-* plus a cached
+# ephemeros-ctl, renders the bespoke GRUB theme + wallpaper from the chosen
+# palette, and snapshots the golden pair into @live-* plus a cached
 # preset. Run as root from an Arch ISO. --dry-run prints the full plan and
 # touches nothing. The script itself stores no credentials; user passwords are
-# only ever set interactively via passwd.
+# only ever set via --password (process args, never files) or passwd.
 set -euo pipefail
 
 SCRIPT_PATH="$(cd -- "$(dirname -- "${BASH_SOURCE[0]:-$0}")" >/dev/null 2>&1 && pwd)/$(basename -- "${BASH_SOURCE[0]:-$0}")"
@@ -24,6 +26,14 @@ BOOTLOADER="grub"
 BLUEPRINT=""
 PRESET="casual"
 USER_PASSWORD=""
+LOCALE="en_US.UTF-8"
+KEYMAP="us"
+TIMEZONE="UTC"
+# Empty until set by --palette / --grub-mode / --sddm-theme; the blueprint
+# fills whatever the CLI left open, the script's own defaults close the rest.
+PALETTE=""
+GRUB_MODE=""
+SDDM_THEME=""
 SKIP_PRESET_PACKAGES=0
 AUTO_RESET=0
 UNATTENDED=0
@@ -56,6 +66,14 @@ Options:
                            (default: bundled blueprint-template/).
   --preset <name>          Preset to cache as a snapshot (default: casual).
   --password <pw>          Set initial password for --user non-interactively.
+  --locale <locale>        System LANG/locale (default: en_US.UTF-8).
+  --keymap <map>           vconsole keymap, e.g. us, cz-qwertz, de, uk (default: us).
+  --timezone <zone>        zoneinfo path, e.g. Europe/Prague (default: UTC).
+  --palette <id>           Theme palette: editorial-light, nordic-frost,
+                           terracotta-warm, midnight-indigo (default: nordic-frost).
+  --sddm-theme <theme>     Anime greeter theme: astronaut, qylock, silent
+                           (default: astronaut; all three are installed).
+  --grub-mode <mode>       GRUB theme mode: preset-sync | unified (default: preset-sync).
   --skip-preset-packages   Keep @live-root lean instead of installing --preset packages.
   --auto-reset             Enable auto_reset=1 in @persist/.state/auto_reset.
   --unattended             No interactive prompts (no passwd prompts).
@@ -119,6 +137,24 @@ while [[ $# -gt 0 ]]; do
     --password)    [[ $# -ge 2 ]] || fail "--password requires a value"
                    USER_PASSWORD="$2"; shift 2 ;;
     --password=*)  USER_PASSWORD="${1#*=}"; shift ;;
+    --locale)      [[ $# -ge 2 && -n "$2" ]] || fail "--locale requires a value"
+                   LOCALE="$2"; shift 2 ;;
+    --locale=*)    LOCALE="${1#*=}"; shift ;;
+    --keymap)      [[ $# -ge 2 && -n "$2" ]] || fail "--keymap requires a value"
+                   KEYMAP="$2"; shift 2 ;;
+    --keymap=*)    KEYMAP="${1#*=}"; shift ;;
+    --timezone)    [[ $# -ge 2 && -n "$2" ]] || fail "--timezone requires a value"
+                   TIMEZONE="$2"; shift 2 ;;
+    --timezone=*)  TIMEZONE="${1#*=}"; shift ;;
+    --palette)     [[ $# -ge 2 && -n "$2" ]] || fail "--palette requires a value"
+                   PALETTE="$2"; shift 2 ;;
+    --palette=*)   PALETTE="${1#*=}"; shift ;;
+    --sddm-theme)  [[ $# -ge 2 && -n "$2" ]] || fail "--sddm-theme requires a value"
+                   SDDM_THEME="$2"; shift 2 ;;
+    --sddm-theme=*) SDDM_THEME="${1#*=}"; shift ;;
+    --grub-mode)   [[ $# -ge 2 && -n "$2" ]] || fail "--grub-mode requires a value"
+                   GRUB_MODE="$2"; shift 2 ;;
+    --grub-mode=*) GRUB_MODE="${1#*=}"; shift ;;
     --skip-preset-packages) SKIP_PRESET_PACKAGES=1; shift ;;
     --auto-reset)  AUTO_RESET=1; shift ;;
     --unattended)  UNATTENDED=1; shift ;;
@@ -147,6 +183,23 @@ TARGET="${TARGET%/}"
 [[ "$SYSTEM_HOSTNAME" =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?$ ]] ||
   fail "invalid --hostname: $SYSTEM_HOSTNAME"
 [[ "$PRESET" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || fail "invalid --preset name: $PRESET"
+[[ "$LOCALE" =~ ^[A-Za-z]{2,4}_[A-Za-z]{2}(\.[A-Za-z0-9-]+)?$ ]] ||
+  fail "invalid --locale '$LOCALE' (expected e.g. en_US.UTF-8)"
+[[ "$KEYMAP" =~ ^[a-z0-9][a-z0-9._-]*$ ]] || fail "invalid --keymap '$KEYMAP'"
+[[ "$TIMEZONE" =~ ^[A-Za-z0-9_-]+(/[A-Za-z0-9_-]+)*$ ]] ||
+  fail "invalid --timezone '$TIMEZONE' (expected a zoneinfo path such as Europe/Prague)"
+case "$PALETTE" in
+  ""|editorial-light|nordic-frost|terracotta-warm|midnight-indigo) ;;
+  *) fail "invalid --palette '$PALETTE' (expected editorial-light, nordic-frost, terracotta-warm or midnight-indigo)" ;;
+esac
+case "$GRUB_MODE" in
+  ""|preset-sync|unified) ;;
+  *) fail "invalid --grub-mode '$GRUB_MODE' (expected preset-sync or unified)" ;;
+esac
+case "$SDDM_THEME" in
+  ""|astronaut|qylock|silent) ;;
+  *) fail "invalid --sddm-theme '$SDDM_THEME' (expected astronaut, qylock or silent)" ;;
+esac
 
 if (( ! DRY_RUN )); then
   [[ "$(id -u)" -eq 0 ]] || fail "bootstrap must run as root (use the Arch ISO)"
@@ -240,20 +293,29 @@ if [[ "$BOOTLOADER" == "grub" ]]; then
   done
 fi
 
-# GRUB theme mode comes from the blueprint (grub_theme_mode:), preset-sync as
-# the v0.2.0 fallback. Read host-side so the dry-run plan prints it too.
-GRUB_THEME_MODE="preset-sync"
-SDDM_THEME="astronaut"
+# GRUB theme mode, palette and SDDM theme resolve as: explicit CLI flag >
+# blueprint base.yaml > v0.3.0 script defaults. Read host-side so the dry-run
+# plan prints the resolved values too.
+PALETTE_BLUEPRINT=""
+GRUB_MODE_BLUEPRINT=""
+SDDM_THEME_BLUEPRINT=""
 if [[ -f "$BLUEPRINT_LOCAL/base.yaml" ]]; then
   theme_mode="$(awk '/^grub_theme_mode:[[:space:]]*/ {print $2; exit}' "$BLUEPRINT_LOCAL/base.yaml" 2>/dev/null || true)"
   case "$theme_mode" in
-    preset-sync|unified) GRUB_THEME_MODE="$theme_mode" ;;
+    preset-sync|unified) GRUB_MODE_BLUEPRINT="$theme_mode" ;;
   esac
   sddm_cfg="$(awk '/^sddm_theme:[[:space:]]*/ {print $2; exit}' "$BLUEPRINT_LOCAL/base.yaml" 2>/dev/null || true)"
   case "$sddm_cfg" in
-    astronaut|qylock|silent) SDDM_THEME="$sddm_cfg" ;;
+    astronaut|qylock|silent) SDDM_THEME_BLUEPRINT="$sddm_cfg" ;;
+  esac
+  palette_cfg="$(awk '/^theme_palette:[[:space:]]*/ {print $2; exit}' "$BLUEPRINT_LOCAL/base.yaml" 2>/dev/null || true)"
+  case "$palette_cfg" in
+    editorial-light|nordic-frost|terracotta-warm|midnight-indigo) PALETTE_BLUEPRINT="$palette_cfg" ;;
   esac
 fi
+GRUB_MODE="${GRUB_MODE:-${GRUB_MODE_BLUEPRINT:-preset-sync}}"
+SDDM_THEME="${SDDM_THEME:-${SDDM_THEME_BLUEPRINT:-astronaut}}"
+PALETTE="${PALETTE:-${PALETTE_BLUEPRINT:-nordic-frost}}"
 
 PRESET_PACKAGES=()
 PRESET_VARIANT=""
@@ -283,6 +345,7 @@ PY
 fi
 
 say "bootstrapping '$SYSTEM_HOSTNAME' user=$USERNAME disk=$DISK bootloader=$BOOTLOADER preset=$PRESET sddm_theme=$SDDM_THEME"
+say "locale=$LOCALE keymap=$KEYMAP timezone=$TIMEZONE palette=$PALETTE grub_mode=$GRUB_MODE"
 say "packages: ${PACKAGES[*]}"
 if (( DRY_RUN )); then
   say "dry-run: validating flags and printing the plan only"
@@ -331,10 +394,10 @@ run pacstrap -K "$TARGET" "${PACKAGES[@]}"
 # ---------------------------------------------------------- system config ---
 
 chrun /usr/bin/sh -c "echo '$SYSTEM_HOSTNAME' > /etc/hostname"
-chrun /usr/bin/sh -c "echo 'LANG=en_US.UTF-8' > /etc/locale.conf"
-chrun /usr/bin/sh -c "echo 'KEYMAP=us' > /etc/vconsole.conf"
-chrun /usr/bin/sh -c "sed -i 's/#en_US.UTF-8 UTF-8/en_US.UTF-8 UTF-8/' /etc/locale.gen && locale-gen"
-chrun /usr/bin/sh -c "ln -sf /usr/share/zoneinfo/UTC /etc/localtime"
+chrun /usr/bin/sh -c "echo 'LANG=$LOCALE' > /etc/locale.conf"
+chrun /usr/bin/sh -c "echo 'KEYMAP=$KEYMAP' > /etc/vconsole.conf"
+chrun /usr/bin/sh -c "test -f /etc/locale.gen || touch /etc/locale.gen; sed -i 's/^#[[:space:]]*\($LOCALE[[:space:]].*\)/\1/' /etc/locale.gen; grep -q '^[[:space:]]*$LOCALE' /etc/locale.gen || echo '$LOCALE UTF-8' >> /etc/locale.gen; locale-gen"
+chrun /usr/bin/sh -c "ln -sf '/usr/share/zoneinfo/$TIMEZONE' /etc/localtime"
 say "creating user $USERNAME (wheel)"
 chrun useradd -m -G wheel -s /usr/bin/bash "$USERNAME"
 if [[ -n "$USER_PASSWORD" ]]; then
@@ -368,6 +431,35 @@ chrun install -Dm644 /opt/arch-ephemeros/system/sddm/10-ephemeros.conf /etc/sddm
 chrun /usr/bin/sh -c "mkdir -p /boot/grub/themes/ephemeros-unified && cp -r /opt/arch-ephemeros/system/grub/themes/ephemeros-unified/. /boot/grub/themes/ephemeros-unified/"
 chrun /usr/bin/sh -c 'for u in /opt/arch-ephemeros/system/systemd/*.service /opt/arch-ephemeros/system/systemd/*.timer; do [ "${u##*/}" = "ephemeros-initrd-reset.service" ] || install -Dm644 "$u" "/etc/systemd/system/${u##*/}"; done'
 
+# --------------------------------------------------------- ephemeros-dots ---
+
+# The dots suite ships next to the repo on the live ISO (/opt/ephemeros-dots)
+# and as a sibling checkout on dev hosts; clone the public repo as a fallback
+# so ephemeros-dotsctl / ephemeros-dots-settings work immediately in @live-*
+# and @presets/casual-* on the installed machine.
+DOTS_BUNDLED=""
+for dots_cand in "$REPO_ROOT/../ephemeros-dots" "/opt/ephemeros-dots"; do
+  if [[ -f "$dots_cand/pyproject.toml" ]]; then DOTS_BUNDLED="$dots_cand"; break; fi
+done
+say "installing ephemeros-dots into $TARGET/opt/ephemeros-dots"
+if (( DRY_RUN )) || [[ -n "$DOTS_BUNDLED" ]]; then
+  say "using bundled ephemeros-dots checkout: ${DOTS_BUNDLED:-/opt/ephemeros-dots (live ISO)}"
+  run rm -rf "$TARGET/opt/ephemeros-dots"
+  run mkdir -p "$TARGET/opt"
+  run /usr/bin/sh -c "cp -a '${DOTS_BUNDLED:-/opt/ephemeros-dots}' '$TARGET/opt/ephemeros-dots' && rm -rf '$TARGET/opt/ephemeros-dots/.git'"
+else
+  say "no bundled ephemeros-dots found; cloning the public repo into the target"
+  if ! run git clone --depth 1 https://github.com/mzradicka/ephemeros-dots.git "$TARGET/opt/ephemeros-dots"; then
+    say "warning: ephemeros-dots clone failed (offline?); dots tools unavailable until re-install"
+  fi
+fi
+if (( DRY_RUN )) || [[ -f "$TARGET/opt/ephemeros-dots/pyproject.toml" ]]; then
+  chrun /usr/bin/sh -c "python3 -m venv --system-site-packages /opt/ephemeros-dots/.venv"
+  chrun /opt/ephemeros-dots/.venv/bin/pip install --no-build-isolation --no-deps /opt/ephemeros-dots
+  chrun ln -sfn /opt/ephemeros-dots/.venv/bin/ephemeros-dotsctl /usr/local/bin/ephemeros-dotsctl
+  chrun ln -sfn /opt/ephemeros-dots/.venv/bin/ephemeros-dots-settings /usr/local/bin/ephemeros-dots-settings
+fi
+
 # ------------------------------------------------------- mkinitcpio hook ----
 
 say "installing the ephemeros mkinitcpio hook"
@@ -397,30 +489,18 @@ else
   chrun /usr/bin/sh -c "grep -q '^GRUB_DISABLE_SUBMENU=' /etc/default/grub || echo 'GRUB_DISABLE_SUBMENU=y' >> /etc/default/grub"
   chrun /usr/bin/sh -c "grep -q '^GRUB_DISABLE_OS_PROBER=' /etc/default/grub || echo 'GRUB_DISABLE_OS_PROBER=true' >> /etc/default/grub"
   chrun /usr/bin/sh -c 'for g in 10_linux 20_linux_xen 30_os-prober 30_uefi-firmware 31_efi_bootnext; do [ -e "/etc/grub.d/$g" ] && chmod -x "/etc/grub.d/$g"; done'
-  say "rendering the GRUB gfxmenu theme (mode=$GRUB_THEME_MODE preset=$PRESET)"
-  chrun /usr/local/bin/ephemeros-ctl bootloader theme --mode "$GRUB_THEME_MODE" --preset "$PRESET" --no-mkconfig
-  say "installing anime GRUB theme assets (xandemon/anime-grub-theme) and wallpaper"
-  if (( DRY_RUN )); then
-    echo "bootstrap: [dry-run] clone https://github.com/xandemon/anime-grub-theme.git -> /boot/grub/themes/ephemeros-anime"
-  else
-    chrun /usr/bin/sh -c '
-      if git clone --depth 1 https://github.com/xandemon/anime-grub-theme.git /opt/arch-ephemeros/themes/anime-grub-theme >/dev/null 2>&1; then
-        mkdir -p /boot/grub/themes/ephemeros-anime /usr/share/backgrounds
-        cp -r /opt/arch-ephemeros/themes/anime-grub-theme/base/. /boot/grub/themes/ephemeros-anime/
-        cp /opt/arch-ephemeros/themes/anime-grub-theme/variants/gojo-satoru.jpeg /boot/grub/themes/ephemeros-anime/image.jpg
-        if [ -f /opt/arch-ephemeros/themes/anime-grub-theme/variants/rem.jpg ]; then
-          cp /opt/arch-ephemeros/themes/anime-grub-theme/variants/rem.jpg /usr/share/backgrounds/ephemeros-wallpaper.jpg
-        else
-          cp /opt/arch-ephemeros/themes/anime-grub-theme/variants/gojo-satoru.jpeg /usr/share/backgrounds/ephemeros-wallpaper.jpg
-        fi
-        if grep -q "^GRUB_THEME=" /etc/default/grub; then
-          sed -i "s|^GRUB_THEME=.*|GRUB_THEME=\"/boot/grub/themes/ephemeros-anime/theme.txt\"|" /etc/default/grub
-        else
-          echo "GRUB_THEME=\"/boot/grub/themes/ephemeros-anime/theme.txt\"" >> /etc/default/grub
-        fi
-      fi
-    '
-  fi
+  say "rendering the bespoke GRUB gfxmenu theme (mode=$GRUB_MODE preset=$PRESET palette=$PALETTE)"
+  chrun /usr/local/bin/ephemeros-ctl bootloader theme --mode "$GRUB_MODE" --preset "$PRESET" --no-mkconfig --theme "$PALETTE"
+  say "rendering the desktop wallpaper from the $PALETTE palette (ephemeros.grub_assets.render_wallpaper_png)"
+  chrun env EPHEMEROS_PALETTE="$PALETTE" /opt/arch-ephemeros/.venv/bin/python -c '
+import os
+from pathlib import Path
+from ephemeros.grub_assets import render_wallpaper_png
+from ephemeros.palettes import get_palette
+Path("/usr/share/backgrounds").mkdir(parents=True, exist_ok=True)
+render_wallpaper_png(Path("/usr/share/backgrounds/ephemeros-wallpaper.png"),
+                     get_palette(os.environ["EPHEMEROS_PALETTE"]))
+' || say "warning: wallpaper render failed (offline or missing venv); continuing"
 fi
 
 # -------------------------------------------- persist state + blueprint -----
@@ -437,6 +517,13 @@ if (( ! DRY_RUN )); then
   ESP_UUID="$(blkid -s UUID -o value "$ESP_PART")"
 fi
 run /usr/bin/sh -c "printf '%s\n' '$ROOT_UUID' > '$TARGET/persist/.state/root_uuid'"
+
+say "linking /etc/ephemeros/blueprint -> /persist/blueprint and sharing state dirs"
+run mkdir -p "$TARGET/etc/ephemeros"
+run ln -sfn /persist/blueprint "$TARGET/etc/ephemeros/blueprint"
+run mkdir -p "$TARGET/persist/state" "$TARGET/persist/state/dots"
+chrun /usr/bin/sh -c "chown -R '$USERNAME':wheel /persist/state /persist/blueprint && chmod 2775 /persist/state /persist/state/dots /persist/blueprint"
+chrun /usr/bin/sh -c "test -f /persist/.state/account.yaml && chmod 600 /persist/.state/account.yaml || true"
 
 say "writing /etc/fstab for /home (@live-home) and /boot (ESP)"
 run /usr/bin/sh -c "cat > '$TARGET/etc/fstab' <<FSTAB
@@ -502,14 +589,29 @@ run btrfs subvolume snapshot "$TOP_AUX/@golden-home" "$TOP_AUX/@live-home"
 run btrfs subvolume snapshot "$TOP_AUX/@golden-root" "$TOP_AUX/@presets/$PRESET-root"
 run btrfs subvolume snapshot "$TOP_AUX/@golden-home" "$TOP_AUX/@presets/$PRESET-home"
 if (( ! DRY_RUN )); then
+  # Snapshot the tuned work baseline first so focus-niri can CoW-alias it.
+  for pname in work; do
+    if [[ -d "$TARGET/persist/blueprint/presets/$pname" && ! -d "$TOP_AUX/@presets/$pname-root" ]]; then
+      btrfs subvolume snapshot "$TOP_AUX/@golden-root" "$TOP_AUX/@presets/$pname-root"
+      btrfs subvolume snapshot "$TOP_AUX/@golden-home" "$TOP_AUX/@presets/$pname-home"
+    fi
+  done
   for pdir in "$TARGET/persist/blueprint/presets"/*; do
     [[ -d "$pdir" ]] || continue
     pname="${pdir##*/}"
     if [[ ! -d "$TOP_AUX/@presets/${pname}-root" ]]; then
-      btrfs subvolume snapshot "$TOP_AUX/@golden-root" "$TOP_AUX/@presets/${pname}-root"
-      btrfs subvolume snapshot "$TOP_AUX/@golden-home" "$TOP_AUX/@presets/${pname}-home"
+      src_root="$TOP_AUX/@golden-root"
+      src_home="$TOP_AUX/@golden-home"
+      if [[ "$pname" == "focus-niri" && -d "$TOP_AUX/@presets/work-root" ]]; then
+        src_root="$TOP_AUX/@presets/work-root"
+        src_home="$TOP_AUX/@presets/work-home"
+      fi
+      btrfs subvolume snapshot "$src_root" "$TOP_AUX/@presets/${pname}-root"
+      btrfs subvolume snapshot "$src_home" "$TOP_AUX/@presets/${pname}-home"
     fi
   done
+else
+  say "dry-run: @presets/focus-niri-{root,home} are CoW-aliased from @presets/work-{root,home}"
 fi
 run umount "$TOP_AUX"
 run rmdir "$TOP_AUX"

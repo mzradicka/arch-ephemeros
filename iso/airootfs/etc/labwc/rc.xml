@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- labwc configuration for the Arch Ephemeros live installer session.
+     Deliberately minimal: the session exists to host the PySide6 installer
+     (autostart -> ephemeros-installer) with sane Wayland defaults. -->
+<labwc_config>
+  <core>
+    <decoration>server</decoration>
+    <gap>0</gap>
+  </core>
+  <theme>
+    <name>Onyx</name>
+    <cornerRadius>8</cornerRadius>
+    <font name="JetBrainsMono Nerd Font" size="10"/>
+  </theme>
+  <keyboard>
+    <keymap layout="us" model="" variant="" options=""/>
+    <resistance strength="1"/>
+  </keyboard>
+  <window>
+    <focusFollowsMouse>false</focusFollowsMouse>
+    <popupOnTop>false</popupOnTop>
+    <cornerSize>8</cornerSize>
+  </window>
+  <cursor>
+    <theme name="default" size="24"/>
+  </cursor>
+</labwc_config>

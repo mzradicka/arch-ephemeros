@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "arch-ephemeros"
-version = "0.2.0"
+version = "0.3.0"
 description = "Ephemeral Arch Linux workstations with persistent state"
 requires-python = ">=3.11"
 license = { text = "MIT" }
@@ -28,6 +28,7 @@ gui = ["PySide6>=6.6"]
 [project.scripts]
 ephemeros-ctl = "ephemeros.cli:main"
 ephemeros-ui = "ephemeros.gui:main"
+ephemeros-installer = "ephemeros.installer_gui:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# ephemeros-live-gui -- boot the Wayland installer session on tty1.
+#
+# Starts a labwc session (seatd-backed DRM) whose /etc/labwc/autostart spawns
+# the PySide6 installer wizard and a foot terminal. Guarded so a stray call
+# from the serial/ttyS0 test console cannot hijack a headless run; use
+# `ephemeros-live-gui --force` to bypass the tty check in CI GUI experiments.
+set -euo pipefail
+
+force=0
+if [[ "${1:-}" == "--force" ]]; then
+  force=1
+  shift
+fi
+
+if [[ $force -eq 0 ]]; then
+  if [[ "$(tty 2>/dev/null || true)" != "/dev/tty1" ]]; then
+    echo "ephemeros-live-gui: refusing to start on $(tty 2>/dev/null || echo 'no tty')" >&2
+    echo "hint: the graphical installer only runs on the physical tty1 console; use ephemeros-live-setup here." >&2
+    exit 1
+  fi
+  if grep -q "ephemeros.nogui=1" /proc/cmdline; then
+    echo "ephemeros-live-gui: disabled by ephemeros.nogui=1 on the kernel command line." >&2
+    exit 0
+  fi
+fi
+
+command -v labwc >/dev/null 2>&1 || {
+  echo "ephemeros-live-gui: error: labwc is not installed on this ISO." >&2
+  exit 1
+}
+if ! compgen -G "/dev/dri/card*" >/dev/null; then
+  echo "ephemeros-live-gui: no /dev/dri/card* DRM device -- staying on the console." >&2
+  echo "hint: run 'ephemeros-live-setup --disk /dev/sdX' for the TUI install." >&2
+  exit 1
+fi
+
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+export XDG_CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
+export XDG_CURRENT_DESKTOP="labwc"
+export XDG_SESSION_TYPE="wayland"
+export GDK_BACKEND=wayland
+export QT_QPA_PLATFORM=wayland
+export MOZ_ENABLE_WAYLAND=1
+export SDL_VIDEODRIVER=wayland
+export XKB_DEFAULT_LAYOUT="${EPHEMEROS_KEYMAP:-us}"
+mkdir -p "$XDG_RUNTIME_DIR"
+chmod 700 "$XDG_RUNTIME_DIR"
+
+# labwc loads ~/.config/labwc/{rc.xml,autostart}; point it at the system
+# profile in /etc/labwc so the installer autostart works for root too.
+mkdir -p "$XDG_CONFIG_HOME"
+ln -sfn /etc/labwc "$XDG_CONFIG_HOME/labwc"
+
+# seatd gives wlroots DRM access without logind; harmless if systemd-managed.
+if command -v seatd-launch >/dev/null 2>&1; then
+  exec seatd-launch -- labwc
+fi
+systemctl start seatd.service >/dev/null 2>&1 || true
+exec labwc "$@"
