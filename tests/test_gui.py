@@ -286,9 +286,11 @@ class CliBridgeArgvTests(unittest.TestCase):
             set(gui._PRIVILEGED_PAIRS),
             {
                 ("pkg", "clean"),
+                ("pkg", "promote"),
                 ("sddm", "install"),
                 ("sddm", "switch"),
                 ("session", "switch"),
+                ("theme", "apply"),
                 ("tutorial", "enable"),
                 ("tutorial", "disable"),
             },
@@ -299,9 +301,11 @@ class CliBridgeArgvTests(unittest.TestCase):
         with AsNonRoot():
             for subargs in (
                 ["pkg", "clean"],
+                ["pkg", "promote", "firefox", "--kind", "pacman", "--target", "base"],
                 ["sddm", "install", "qylock"],
                 ["sddm", "switch", "astronaut"],
                 ["session", "switch", "hyprland", "--preset", "casual"],
+                ["theme", "apply", "midnight-indigo"],
                 ["tutorial", "enable"],
                 ["tutorial", "disable"],
                 ["bootloader", "theme", "--mode", "unified"],
@@ -317,8 +321,16 @@ class CliBridgeArgvTests(unittest.TestCase):
                 ["sddm", "list"],
                 ["sddm", "status"],
                 ["session", "list"],
+                ["theme", "list"],
+                ["theme", "status"],
                 ["tutorial", "status"],
                 ["dots", "apply", "--preset", "casual", "--variant", "lucid"],
+                ["dots", "reset"],
+                ["diff"],
+                ["status"],
+                ["pkg", "diff"],
+                ["github", "status"],
+                ["repo", "list"],
             ):
                 with self.subTest(subargs=subargs):
                     self.assertFalse(bridge.needs_root(subargs))
@@ -350,7 +362,6 @@ class CliBridgeArgvTests(unittest.TestCase):
                 ["dots", "apply", "--preset", "dev-work"],
                 ["github", "repos", "--counts"],
                 ["pkg", "diff"],
-                ["pkg", "promote", "firefox", "--kind", "pacman", "--target", "base"],
                 ["link-account", "--show"],
                 ["blueprint", "push"],
             ):
@@ -508,11 +519,63 @@ class MainWindowTestCase(unittest.TestCase):
 
 
 class MainWindowTabTests(MainWindowTestCase):
-    def test_four_named_tabs_in_order(self) -> None:
-        tabs = self.grab(gui.QTabWidget, "tab_widget")
-        self.assertEqual(tabs.count(), 4)
-        names = [tabs.widget(index).objectName() for index in range(tabs.count())]
-        self.assertEqual(names, ["tab_diff", "tab_presets", "tab_github", "tab_account"])
+    def test_nav_rail_switches_five_sections(self) -> None:
+        from PySide6.QtWidgets import QListWidget, QStackedWidget
+
+        rail = self.grab(QListWidget, "nav_rail")
+        stack = self.grab(QStackedWidget, "section_stack")
+        self.assertEqual(rail.count(), 5)
+        self.assertEqual(stack.count(), 5)
+        self.assertEqual(
+            [stack.widget(i).objectName() for i in range(stack.count())],
+            [name for _label, name in gui.MainWindow.SECTIONS],
+        )
+        self.assertEqual(
+            [name for _label, name in gui.MainWindow.SECTIONS],
+            [
+                "section_overview",
+                "section_sessions",
+                "section_themes",
+                "section_packages",
+                "section_updates",
+            ],
+        )
+        self.assertEqual(stack.currentIndex(), 0)
+        rail.setCurrentRow(2)
+        self.assertEqual(stack.currentIndex(), 2)
+        self.assertEqual(stack.currentWidget().objectName(), "section_themes")
+
+    def test_section_widgets_reach_via_object_names(self) -> None:
+        from PySide6.QtWidgets import QComboBox, QLabel, QListWidget, QStackedWidget, QTableWidget
+
+        stack = self.grab(QStackedWidget, "section_stack")
+        pages = {stack.widget(i).objectName(): stack.widget(i) for i in range(stack.count())}
+
+        def names_in(page: str, cls, prefix: str = "") -> set[str]:
+            return {
+                widget.objectName()
+                for widget in pages[page].findChildren(cls)
+                if widget.objectName().startswith(prefix)
+            }
+
+        self.assertTrue(
+            {"pill_baseline", "pill_preset", "pill_palette", "pill_session"}
+            <= names_in("section_overview", QLabel, "pill")
+        )
+        self.assertIn("temp_packages_list", names_in("section_overview", QListWidget))
+        self.assertIn("session_combo", names_in("section_sessions", QComboBox))
+        self.assertIn("preset_combo", names_in("section_sessions", QComboBox))
+        self.assertIn("palette_combo", names_in("section_themes", QComboBox))
+        self.assertIn("grub_mode_combo", names_in("section_themes", QComboBox))
+        self.assertIn("sddm_theme_combo", names_in("section_themes", QComboBox))
+        self.assertIn("permanent_packages_list", names_in("section_packages", QListWidget))
+        self.assertIn("repos_table", names_in("section_updates", QTableWidget))
+
+    def test_no_legacy_tab_widget_remains(self) -> None:
+        from PySide6.QtWidgets import QTabWidget
+
+        self.assertIsNone(self.window.findChild(QTabWidget, "tab_widget"))
+        self.assertIsNone(self.window.findChild(QTabWidget))
 
     def test_tray_only_when_system_tray_available(self) -> None:
         if gui.QSystemTrayIcon.isSystemTrayAvailable():
@@ -530,6 +593,13 @@ class MainWindowTabTests(MainWindowTestCase):
         self.assertEqual(
             self.grab(QLabel, "baseline_value_label").text(), "golden"
         )
+        self.assertEqual(
+            self.grab(QLabel, "pill_baseline").text(), "baseline: golden"
+        )
+        self.assertEqual(
+            self.grab(QLabel, "pill_preset").text(), "preset: dev-work"
+        )
+        self.assertTrue(self.grab(QLabel, "pill_palette").text().startswith("palette:"))
         self.assertTrue(self.grab(QCheckBox, "auto_reset_check").isChecked())
         combo = self.grab(QComboBox, "preset_combo")
         self.assertEqual(combo.count(), 2)
@@ -620,13 +690,13 @@ class MainWindowActionTests(MainWindowTestCase):
         self.assertEqual(argv[0], "ephemeros-ctl")
         self.assertEqual(subargv(argv), ["dots", "apply", "--preset", "plain-hyprland"])
 
-    def test_add_package_promotes_to_base_without_root(self) -> None:
+    def test_add_package_promotes_with_pkexec_pkg_promote(self) -> None:
         from PySide6.QtWidgets import QLineEdit
 
         self.grab(QLineEdit, "package_name_edit").setText("firefox")
         self.click("add_package_button")
         argv = self.executor.last_argv("pkg", "promote")
-        self.assertEqual(argv[0], "ephemeros-ctl")
+        self.assertEqual(argv[0], "pkexec")
         self.assertEqual(
             subargv(argv),
             ["pkg", "promote", "firefox", "--kind", "pacman", "--target", "base"],
@@ -700,11 +770,31 @@ class MainWindowActionTests(MainWindowTestCase):
         self.assertEqual(self.executor.count("status"), before + 1)
 
     def test_error_envelope_reported_in_status_bar(self) -> None:
+        from PySide6.QtWidgets import QFrame, QLabel, QPlainTextEdit
+
         self.executor.failures[("github", "repos")] = ("gh: not installed", "GITHUB_MISSING")
         self.click("refresh_repos_button")
         message = self.window.status_bar.currentMessage()
         self.assertIn("GITHUB_MISSING", message)
         self.assertIn("gh: not installed", message)
+        banner = self.grab(QFrame, "error_banner")
+        self.assertFalse(banner.isHidden())
+        self.assertIn("gh: not installed", self.grab(QLabel, "error_banner_label").text())
+        log_text = self.grab(QPlainTextEdit, "log_drawer").toPlainText()
+        self.assertIn("error[GITHUB_MISSING]", log_text)
+        self.click("error_banner_dismiss_button")
+        self.assertTrue(banner.isHidden())
+
+    def test_banner_hides_and_window_survives_after_success(self) -> None:
+        from PySide6.QtWidgets import QFrame
+
+        self.executor.failures[("github", "repos")] = ("gh: boom", "GITHUB_MISSING")
+        self.click("refresh_repos_button")
+        self.assertFalse(self.grab(QFrame, "error_banner").isHidden())
+        del self.executor.failures[("github", "repos")]
+        self.click("refresh_repos_button")
+        self.assertTrue(self.grab(QFrame, "error_banner").isHidden())
+        self.click("refresh_all_button")  # still responsive
 
 
 class MainWindowDesktopControlsTests(MainWindowTestCase):
@@ -724,6 +814,18 @@ class MainWindowDesktopControlsTests(MainWindowTestCase):
         self.assertFalse(dialog.tutorial_back_button.isEnabled())
         self.assertTrue(dialog.tutorial_next_button.isEnabled())
         self.assertFalse(dialog.dont_show_again_check.isChecked())
+
+    def test_tutorial_matches_window_palette(self) -> None:
+        self.refresh_with(
+            themes={
+                "palette": "midnight-indigo",
+                "grub_mode": "preset-sync",
+                "sddm_theme": "astronaut",
+            }
+        )
+        self.click("open_tutorial_button")
+        dialog = self.grab(gui.TutorialDialog, "tutorial_dialog")
+        self.assertIn("ephemeros-qss:midnight-indigo", dialog.styleSheet())
 
     def test_tutorial_button_reflects_persisted_disabled_state(self) -> None:
         self.refresh_with(tutorial={"disabled": True})
@@ -850,7 +952,21 @@ class MainWindowDesktopControlsTests(MainWindowTestCase):
         self.click("apply_grub_theme_button")
         argv = self.executor.last_argv("bootloader", "theme")
         self.assertEqual(argv[0], "pkexec")
-        self.assertEqual(subargv(argv), ["bootloader", "theme", "--mode", "unified"])
+        # unified mode pins the palette selected on the Themes section
+        self.assertEqual(
+            subargv(argv),
+            ["bootloader", "theme", "--mode", "unified", "--palette", "nordic-frost"],
+        )
+
+    def test_apply_grub_preset_sync_passes_no_palette(self) -> None:
+        from PySide6.QtWidgets import QComboBox
+
+        combo = self.grab(QComboBox, "grub_mode_combo")
+        combo.setCurrentIndex(combo.findData("preset-sync"))
+        self.click("apply_grub_theme_button")
+        argv = self.executor.last_argv("bootloader", "theme")
+        self.assertEqual(argv[0], "pkexec")
+        self.assertEqual(subargv(argv), ["bootloader", "theme", "--mode", "preset-sync"])
 
     def test_status_populates_session_grub_and_sddm_widgets(self) -> None:
         from PySide6.QtWidgets import QComboBox
@@ -898,6 +1014,270 @@ class MainWindowLifecycleTests(MainWindowTestCase):
         self.assertFalse(self.window.isVisible())
 
 
+class GuiShellControlsTests(MainWindowTestCase):
+    """Header banner, log drawer and aliased quick controls."""
+
+    def test_log_drawer_toggle_collapses_drawer(self) -> None:
+        from PySide6.QtWidgets import QPlainTextEdit
+
+        drawer = self.grab(QPlainTextEdit, "log_drawer")
+        toggle = self.grab(gui.QPushButton, "log_drawer_toggle")
+        self.assertTrue(drawer.isHidden())
+        toggle.click()
+        self.assertFalse(drawer.isHidden())
+        self.assertIn("Hide", toggle.text())
+        toggle.click()
+        self.assertTrue(drawer.isHidden())
+
+    def test_broken_status_refresh_does_not_raise(self) -> None:
+        self.executor.failures[("status",)] = ("ctl missing", "EXECUTION_FAILED")
+        self.window.refresh_all()  # must never crash or hang
+        self.assertIn("error[EXECUTION_FAILED]", self.window.log_drawer.toPlainText())
+        del self.executor.failures[("status",)]
+        self.window.refresh_all()
+        self.assertIn("done: ephemeros-ctl status", self.window.log_drawer.toPlainText())
+
+    def test_failed_command_banners_then_success_clears(self) -> None:
+        from PySide6.QtWidgets import QFrame
+
+        self.executor.failures[("github", "repos")] = ("gh: boom", "GITHUB_MISSING")
+        self.click("refresh_repos_button")
+        banner = self.grab(QFrame, "error_banner")
+        self.assertFalse(banner.isHidden())
+        self.assertIn("gh: boom", self.grab(gui.QLabel, "error_banner_label").text())
+        del self.executor.failures[("github", "repos")]
+        self.click("refresh_repos_button")
+        self.assertTrue(banner.isHidden())
+
+    def test_show_tutorial_button_opens_dialog(self) -> None:
+        self.click("show_tutorial_button")
+        dialog = self.grab(gui.TutorialDialog, "tutorial_dialog")
+        self.assertIs(dialog, self.window._tutorial_dialog)
+
+    def test_sessions_section_live_reset_alias_dispatches_dots_reset(self) -> None:
+        self.click("dots_live_reset_button")
+        argv = self.executor.last_argv("dots", "reset")
+        self.assertEqual(argv[0], "ephemeros-ctl")
+
+
+class GuiThemingTests(MainWindowTestCase):
+    """build_qss engine + palette auto-apply wiring."""
+
+    def test_build_qss_known_palettes(self) -> None:
+        seen: set[str] = set()
+        for palette_id in gui.THEME_PALETTES:
+            qss = gui.build_qss(palette_id)
+            self.assertIn(f"ephemeros-qss:{palette_id}", qss)
+            for marker in ("QFrame#card", "#nav_rail", "#log_drawer", "#dots_diff_view",
+                           "#pill_baseline", "#error_banner", "border-radius: 14px"):
+                self.assertIn(marker, qss, f"{palette_id} misses {marker}")
+            self.assertIn("monospace", qss)
+            seen.add(qss)
+        self.assertEqual(len(seen), len(gui.THEME_PALETTES))  # genuinely distinct
+
+    def test_build_qss_editorial_light_is_ink_on_ivory(self) -> None:
+        qss = gui.build_qss("editorial-light")
+        self.assertIn("#f6f3ec", qss)  # ivory background
+        self.assertIn("#1f2428", qss)  # dark ink text
+
+    def test_build_qss_unknown_id_falls_back_to_nordic_frost(self) -> None:
+        self.assertEqual(gui.build_qss("catppuccin-nonsense"), gui.build_qss("nordic-frost"))
+        self.assertEqual(gui.build_qss(""), gui.build_qss("nordic-frost"))
+        self.assertIn("ephemeros-qss:nordic-frost", gui.build_qss("bogus"))
+
+    def test_startup_themes_window_from_default_palette(self) -> None:
+        self.assertIn("ephemeros-qss:nordic-frost", self.window.styleSheet())
+        self.assertEqual(self.window.palette_combo.currentData(), "nordic-frost")
+
+    def test_status_auto_applies_reported_palette(self) -> None:
+        self.refresh_with(
+            themes={
+                "palette": "editorial-light",
+                "grub_mode": "preset-sync",
+                "sddm_theme": "astronaut",
+            }
+        )
+        self.assertIn("ephemeros-qss:editorial-light", self.window.styleSheet())
+        self.assertIn("#f6f3ec", self.window.styleSheet())
+        self.assertEqual(self.window.palette_combo.currentData(), "editorial-light")
+        self.assertIn("Editorial Light", self.window.pill_palette.text())
+
+    def test_status_without_palette_key_falls_back_to_base_theme_palette(self) -> None:
+        # STATUS_DATA carries no themes block; the local base.yaml default wins.
+        self.assertIn("ephemeros-qss:nordic-frost", self.window.styleSheet())
+
+    def test_apply_palette_button_uses_pkexec_and_rethemes_immediately(self) -> None:
+        from PySide6.QtWidgets import QComboBox
+
+        combo = self.grab(QComboBox, "palette_combo")
+        self.assertEqual(
+            [combo.itemData(i) for i in range(combo.count())],
+            ["editorial-light", "nordic-frost", "terracotta-warm", "midnight-indigo"],
+        )
+        combo.setCurrentIndex(combo.findData("terracotta-warm"))
+        self.click("apply_palette_button")
+        argv = self.executor.last_argv("theme", "apply")
+        self.assertEqual(argv[0], "pkexec")
+        self.assertEqual(subargv(argv), ["theme", "apply", "terracotta-warm"])
+        self.assertIn("ephemeros-qss:terracotta-warm", self.window.styleSheet())
+        self.assertGreaterEqual(self.executor.count("status"), 2)  # refreshed after
+        # the applied choice survives the follow-up refresh even when the
+        # canned status fixture does not echo the palette back
+        self.assertIn("ephemeros-qss:terracotta-warm", self.window.styleSheet())
+
+    def refresh_with(self, **extra: Any) -> None:
+        status = dict(STATUS_DATA)
+        status.update(extra)
+        self.executor.responses[("status",)] = status
+        self.window.refresh_all()
+
+
+class GuiSessionPresetCompatTests(MainWindowTestCase):
+    """`session switch` must not force an incompatible preset."""
+
+    CASUAL_YAML = """name: casual
+description: hyprland/niri only
+sessions:
+- hyprland
+- niri
+"""
+    WORK_YAML = """name: work
+description: kde + gnome
+sessions:
+- plasma
+- gnome
+"""
+    STATUS = {
+        "btrfs": {
+            "active_baseline": "golden",
+            "reset_target": None,
+            "auto_reset": False,
+            "presets": ["casual", "work"],
+        },
+        "dots": {"active_preset": "casual", "managed_links": 3},
+    }
+
+    def setUp(self) -> None:
+        super().setUp()
+        for name, body in (("casual", self.CASUAL_YAML), ("work", self.WORK_YAML)):
+            directory = self.config_dir / "presets" / name
+            directory.mkdir(parents=True, exist_ok=True)
+            (directory / "preset.yaml").write_text(body, encoding="utf-8")
+        self.executor.responses[("status",)] = self.STATUS
+        self.window.refresh_all()
+
+    def ensure_session(self, session: str) -> None:
+        combo = self.grab(gui.QComboBox, "session_combo")
+        if combo.findData(session) < 0:
+            combo.addItem(f"{session} (wayland)", session)
+        combo.setCurrentIndex(combo.findData(session))
+
+    def test_incompatible_preset_is_auto_resolved(self) -> None:
+        self.assertEqual(self.window.preset_combo.currentText(), "casual")
+        self.ensure_session("plasma")
+        self.click("switch_session_button")
+        argv = self.executor.last_argv("session", "switch")
+        self.assertEqual(argv[0], "pkexec")
+        # casual declares hyprland/niri only -> work (plasma/gnome) is resolved
+        self.assertEqual(
+            subargv(argv), ["session", "switch", "plasma", "--preset", "work"]
+        )
+
+    def test_no_compatible_preset_omits_flag(self) -> None:
+        self.ensure_session("sway")
+        self.click("switch_session_button")
+        argv = self.executor.last_argv("session", "switch")
+        self.assertEqual(subargv(argv), ["session", "switch", "sway"])
+        self.assertNotIn("--preset", subargv(argv))
+
+    def test_compatible_preset_is_kept(self) -> None:
+        self.ensure_session("hyprland")
+        self.click("switch_session_button")
+        argv = self.executor.last_argv("session", "switch")
+        self.assertEqual(
+            subargv(argv), ["session", "switch", "hyprland", "--preset", "casual"]
+        )
+
+
+class GuiUpdatesSectionTests(MainWindowTestCase):
+    """Golden-snapshot / blueprint controls on the Updates & Sync page."""
+
+    def test_schedule_reset_now_uses_pkexec(self) -> None:
+        self.click("schedule_reset_now_button")
+        argv = self.executor.last_argv("schedule-reset")
+        self.assertEqual(argv[0], "pkexec")
+        self.assertEqual(subargv(argv), ["schedule-reset", "golden"])
+
+    def test_update_golden_uses_pkexec(self) -> None:
+        self.click("update_golden_button")
+        argv = self.executor.last_argv("update-golden")
+        self.assertEqual(argv[0], "pkexec")
+        self.assertEqual(subargv(argv), ["update-golden"])
+
+    def test_rollback_golden_uses_pkexec(self) -> None:
+        self.click("rollback_golden_button")
+        argv = self.executor.last_argv("rollback-golden")
+        self.assertEqual(argv[0], "pkexec")
+        self.assertEqual(subargv(argv), ["rollback-golden"])
+
+    def test_pull_blueprint_needs_no_root(self) -> None:
+        self.click("pull_blueprint_button")
+        argv = self.executor.last_argv("blueprint", "pull")
+        self.assertEqual(argv[0], "ephemeros-ctl")
+        self.assertEqual(subargv(argv), ["blueprint", "pull"])
+
+
+class GuiDotsLauncherTests(MainWindowTestCase):
+    """ephemeros-dots-settings launch hook with an injectable callable."""
+
+    def make_window(self, dots_launcher: Any = None) -> Any:
+        bridge = gui.CliBridge(
+            executor=self.executor,
+            config_dir=self.config_dir,
+            persist_dir=Path(self.tmp.name) / "persist",
+        )
+        window = gui.MainWindow(
+            bridge, synchronous=True, dots_launcher=dots_launcher
+        )
+        self.addCleanup(window.quit)
+        return window
+
+    def test_injected_launcher_is_called(self) -> None:
+        calls: list[int] = []
+        window = self.make_window(dots_launcher=lambda: calls.append(1))
+        button = window.findChild(gui.QPushButton, "launch_dots_settings_button")
+        self.assertIsNotNone(button)
+        assert button is not None
+        button.click()
+        self.assertEqual(calls, [1])
+        self.assertTrue(window.error_banner.isHidden())
+
+    def test_default_launcher_spawns_detached(self) -> None:
+        window = self.make_window()
+        with mock.patch.object(gui.shutil, "which", return_value="/usr/bin/ephemeros-dots-settings"), \
+                mock.patch.object(gui.QProcess, "startDetached", return_value=True) as detached:
+            window.findChild(gui.QPushButton, "launch_dots_settings_button").click()
+        detached.assert_called_once_with("/usr/bin/ephemeros-dots-settings")
+        self.assertTrue(window.error_banner.isHidden())
+
+    def test_missing_program_reports_actionable_error(self) -> None:
+        window = self.make_window()
+        with mock.patch.object(gui.shutil, "which", return_value=None):
+            window.findChild(gui.QPushButton, "launch_dots_settings_button").click()
+        self.assertFalse(window.error_banner.isHidden())
+        self.assertIn(
+            "ephemeros-dots-settings", window.error_banner_label.text()
+        )
+        self.assertIn("not found in PATH", window.log_drawer.toPlainText())
+
+    def test_failed_detached_spawn_reports_error(self) -> None:
+        window = self.make_window()
+        with mock.patch.object(gui.shutil, "which", return_value="/usr/bin/ephemeros-dots-settings"), \
+                mock.patch.object(gui.QProcess, "startDetached", return_value=False):
+            window.findChild(gui.QPushButton, "launch_dots_settings_button").click()
+        self.assertFalse(window.error_banner.isHidden())
+
+
 # --------------------------------------------------------------------------
 # TutorialDialog
 # --------------------------------------------------------------------------
@@ -923,6 +1303,53 @@ class TutorialDialogTests(unittest.TestCase):
         self.assertEqual(dialog.tutorial_pages.objectName(), "tutorial_pages")
         self.assertGreaterEqual(dialog.tutorial_pages.count(), 4)
         self.assertFalse(dialog.dont_show_again_check.isChecked())
+
+    def test_styled_cards_present_on_every_page(self) -> None:
+        from PySide6.QtWidgets import QFrame
+
+        dialog = self.make_dialog()
+        for index in range(4):
+            card = dialog.findChild(QFrame, f"tutorial_card_{index}")
+            self.assertIsNotNone(card, f"missing tutorial_card_{index}")
+            self.assertTrue(card.property("tutorialCard"))
+        self.assertEqual(dialog.tutorial_pages.count(), 4)
+
+    def test_shortcuts_page_lists_cheatsheet(self) -> None:
+        dialog = self.make_dialog()
+        page = dialog.tutorial_pages.widget(2)
+        blob = " ".join(label.text() for label in page.findChildren(gui.QLabel))
+        for combo in (
+            "Super+Return",
+            "Super+D",
+            "Super+B",
+            "Super+E",
+            "Super+Comma",
+            "Super+Shift+C",
+            "Super+Q",
+            "Super+Escape",
+        ):
+            self.assertIn(combo, blob)
+
+    def test_ephemeral_and_persist_pages(self) -> None:
+        dialog = self.make_dialog()
+        first = " ".join(
+            label.text() for label in dialog.tutorial_pages.widget(0).findChildren(gui.QLabel)
+        )
+        self.assertIn("@golden-root", first)
+        self.assertIn("@live-root", first)
+        self.assertIn("@persist", first)
+        last = " ".join(
+            label.text() for label in dialog.tutorial_pages.widget(3).findChildren(gui.QLabel)
+        )
+        for token in ("pkg promote", "persist add", "Auto-reset", "Don't show"):
+            self.assertIn(token, last)
+
+    def test_dialog_matches_requested_palette(self) -> None:
+        dialog = self.make_dialog(palette_id="editorial-light")
+        self.assertIn("ephemeros-qss:editorial-light", dialog.styleSheet())
+        self.assertIn("#f6f3ec", dialog.styleSheet())
+        plain = self.make_dialog(palette_id="bogus-palette")
+        self.assertIn("ephemeros-qss:nordic-frost", plain.styleSheet())
 
     def test_page_content_mentions_core_concepts(self) -> None:
         dialog = self.make_dialog()
