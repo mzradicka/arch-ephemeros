@@ -32,7 +32,7 @@ DRY_RUN=0
 # from blueprint base.yaml (grub, sddm, qt6-*, ...). Kept lean on purpose.
 REQUIRED_PACKAGES=(
   base linux btrfs-progs dosfstools networkmanager git
-  python python-yaml python-pip polkit efibootmgr
+  python python-yaml python-pip python-setuptools python-wheel polkit efibootmgr
 )
 FALLBACK_PACKAGES=(
   base linux linux-firmware mkinitcpio systemd openssh
@@ -346,6 +346,7 @@ else
   say "installing GRUB to the ESP (standard + removable fallback so OVMF without NVRAM boots too)"
   chrun grub-install --target=x86_64-efi --efi-directory=/boot --bootloader-id=GRUB --no-nvram --removable
   chrun /usr/bin/sh -c "mkdir -p /etc/default && { test -f /etc/default/grub || printf 'GRUB_DEFAULT=0\nGRUB_TIMEOUT=5\nGRUB_CMDLINE_LINUX_DEFAULT=\"quiet\"\n' > /etc/default/grub; }"
+  chrun /usr/bin/sh -c 'if grep -q "^GRUB_DEFAULT=" /etc/default/grub; then sed -i "s|^GRUB_DEFAULT=.*|GRUB_DEFAULT=\"Arch Ephemeros (live, ephemeral)\"|" /etc/default/grub; else echo "GRUB_DEFAULT=\"Arch Ephemeros (live, ephemeral)\"" >> /etc/default/grub; fi'
   chrun /usr/bin/sh -c "grep -q '^GRUB_DISABLE_SUBMENU=' /etc/default/grub || echo 'GRUB_DISABLE_SUBMENU=y' >> /etc/default/grub"
   chrun /usr/bin/sh -c "grep -q '^GRUB_DISABLE_OS_PROBER=' /etc/default/grub || echo 'GRUB_DISABLE_OS_PROBER=true' >> /etc/default/grub"
   say "rendering the GRUB gfxmenu theme (mode=$GRUB_THEME_MODE preset=$PRESET)"
@@ -379,7 +380,7 @@ chrun /usr/local/bin/ephemeros-ctl bootloader sync --type "$BOOTLOADER" --root-u
 if (( VM_SERIAL )); then
   say "enabling ttyS0 serial console + autologin for VM testing"
   chrun /usr/bin/sh -c "mkdir -p /etc/systemd/system/serial-getty@ttyS0.service.d && printf '[Service]\nExecStart=\nExecStart=-/sbin/agetty --autologin root --keep-baud 115200,57600,38400,9600 %%I linux\n' > /etc/systemd/system/serial-getty@ttyS0.service.d/autologin.conf"
-  chrun /usr/bin/sh -c 'for f in /boot/loader/entries/ephemeros-*.conf; do [ -f "$f" ] && sed -i "s/^options /options console=ttyS0,115200 /" "$f"; done; if [ -f /boot/limine.conf ]; then sed -i "s/kernel_cmdline: /kernel_cmdline: console=ttyS0,115200 /" /boot/limine.conf; fi; if [ -f /boot/grub/ephemeros.cfg ]; then sed -i "s/^\([[:space:]]*linux \)/\1console=ttyS0,115200 /" /boot/grub/ephemeros.cfg; fi'
+  chrun /usr/bin/sh -c 'for f in /boot/loader/entries/ephemeros-*.conf; do [ -f "$f" ] && sed -i "s/^options /options console=ttyS0,115200 /" "$f"; done; if [ -f /boot/limine.conf ]; then sed -i "s/kernel_cmdline: /kernel_cmdline: console=ttyS0,115200 /" /boot/limine.conf; fi; if [ -f /boot/grub/ephemeros.cfg ]; then sed -i "s#^\([[:space:]]*linux /[^ ]* \)#\1console=ttyS0,115200 #" /boot/grub/ephemeros.cfg; fi'
   if [[ "$BOOTLOADER" == "grub" ]]; then
     chrun /usr/bin/sh -c 'touch /etc/default/grub; grep -q "^GRUB_CMDLINE_LINUX_DEFAULT=" /etc/default/grub || echo "GRUB_CMDLINE_LINUX_DEFAULT=\"quiet\"" >> /etc/default/grub; sed -i "/^GRUB_CMDLINE_LINUX_DEFAULT=/ { /console=ttyS0,115200/! s/\"\([^\"]*\)\"/\"\1 console=ttyS0,115200\"/ }" /etc/default/grub'
     chrun grub-mkconfig -o /boot/grub/grub.cfg

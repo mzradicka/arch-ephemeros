@@ -183,6 +183,8 @@ class BootstrapScriptTests(unittest.TestCase):
             "--bootloader-id=GRUB --no-nvram --removable",
             out,
         )
+        self.assertIn("GRUB_DEFAULT=", out)
+        self.assertIn("Arch Ephemeros (live, ephemeral)", out)
         self.assertIn("GRUB_DISABLE_SUBMENU=y", out)
         self.assertIn("GRUB_DISABLE_OS_PROBER=true", out)
         self.assertIn("bootloader theme --mode preset-sync --preset casual --no-mkconfig", out)
@@ -196,7 +198,8 @@ class BootstrapScriptTests(unittest.TestCase):
         # pacstrap list must carry the GRUB tooling packages.
         packages_line = next(ln for ln in out.splitlines() if ln.startswith("bootstrap: packages:"))
         for pkg in ("grub", "efibootmgr", "base", "linux", "btrfs-progs", "dosfstools",
-                    "networkmanager", "git", "python", "python-yaml", "python-pip", "polkit"):
+                    "networkmanager", "git", "python", "python-yaml", "python-pip",
+                    "python-setuptools", "python-wheel", "polkit"):
             self.assertIn(pkg, packages_line.split())
 
     def test_dry_run_vm_serial_grub_console(self) -> None:
@@ -205,6 +208,7 @@ class BootstrapScriptTests(unittest.TestCase):
         out = result.stdout
         self.assertIn("serial-getty@ttyS0", out)
         self.assertIn("/boot/grub/ephemeros.cfg", out)
+        self.assertIn("linux /[^ ]* ", out)
         self.assertIn("console=ttyS0,115200", out)
         self.assertIn("GRUB_CMDLINE_LINUX_DEFAULT", out)
         self.assertIn("grub-mkconfig -o /boot/grub/grub.cfg", out)
