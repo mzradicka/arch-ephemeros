@@ -964,10 +964,10 @@ class MainWindow(QMainWindow):
     #: ``(nav label, page objectName)`` for the five rail rows, in order.
     SECTIONS: tuple[tuple[str, str], ...] = (
         ("◉  Overview", "section_overview"),
-        ("⚡  Sessions & Dots", "section_sessions"),
-        ("🎨  Themes & Boot", "section_themes"),
-        ("📦  Packages & Persist", "section_packages"),
-        ("🔄  Updates & Sync", "section_updates"),
+        ("⇄  Sessions & Dots", "section_sessions"),
+        ("◈  Themes & Boot", "section_themes"),
+        ("⊞  Packages & Persist", "section_packages"),
+        ("↻  Updates & Sync", "section_updates"),
     )
 
     def __init__(

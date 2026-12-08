@@ -463,6 +463,16 @@ class AccountConfigTests(ConfigTestCase):
         mode = stat.S_IMODE(target.stat().st_mode)
         self.assertEqual(mode, 0o600)
 
+    def test_atomic_write_text_preserves_existing_mode_or_defaults_0644(self) -> None:
+        from ephemeros.config import atomic_write_text
+
+        new_file = self.tmp / "base.yaml"
+        atomic_write_text(new_file, "version: 1\n")
+        self.assertEqual(stat.S_IMODE(new_file.stat().st_mode), 0o644)
+        os.chmod(new_file, 0o664)
+        atomic_write_text(new_file, "version: 2\n")
+        self.assertEqual(stat.S_IMODE(new_file.stat().st_mode), 0o664)
+
     def test_refuses_path_inside_git_repo(self) -> None:
         repo = self.tmp / "repo"
         (repo / ".git").mkdir(parents=True)

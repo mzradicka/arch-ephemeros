@@ -16,6 +16,7 @@ from __future__ import annotations
 import os
 import pwd
 import re
+import stat
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -179,6 +180,13 @@ def atomic_write_text(path: Path, content: str, *, mode: int | None = None) -> N
     parent = target.parent
     parent.mkdir(parents=True, exist_ok=True)
 
+    resolved_mode = mode
+    if resolved_mode is None:
+        if target.exists():
+            resolved_mode = stat.S_IMODE(target.stat().st_mode)
+        else:
+            resolved_mode = 0o644
+
     fd, temp_name = tempfile.mkstemp(dir=parent, prefix=f".{target.name}.", suffix=".tmp")
     temp_path = Path(temp_name)
     try:
@@ -186,8 +194,7 @@ def atomic_write_text(path: Path, content: str, *, mode: int | None = None) -> N
             handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
-        if mode is not None:
-            os.chmod(temp_path, mode)
+        os.chmod(temp_path, resolved_mode)
         os.replace(temp_path, target)
     except BaseException:
         temp_path.unlink(missing_ok=True)
