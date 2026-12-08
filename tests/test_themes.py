@@ -332,7 +332,7 @@ class SetGrubThemeModeTests(unittest.TestCase):
                 self.assertEqual(result.theme_name, preset)
                 text = self.theme_txt.read_text(encoding="utf-8")
                 self.assertIn(
-                    f'background_color: "{themes.GRUB_PRESET_PALETTES[preset].background}"',
+                    f'desktop-color: "{themes.GRUB_PRESET_PALETTES[preset].background}"',
                     text,
                 )
                 self.assertIn(f"mode=preset-sync theme={preset}", self.cfg.read_text("utf-8"))
@@ -454,8 +454,11 @@ class SystemAssetTests(unittest.TestCase):
         self.assertEqual(text, themes.render_grub_theme_txt("unified"))
         self.assertEqual(text.count("{"), text.count("}"))
         self.assertGreater(text.count("{"), 2)
-        self.assertIn(f'background_color: "{themes.GRUB_PRESET_PALETTES["unified"].background}";', text)
-        for element in ("+ hbox {", "+ vbox {", "+ menu {", "+ label {"):
+        self.assertIn(f'desktop-color: "{themes.GRUB_PRESET_PALETTES["unified"].background}"', text)
+        for line in text.splitlines():
+            if not line.lstrip().startswith("#"):
+                self.assertNotIn(";", line)
+        for element in ("+ hbox {", "+ boot_menu {", "+ label {"):
             self.assertIn(element, text)
         self.assertIn("@TIMEOUT_NOTIFICATION_LONG@", text)
         for colour in re.findall(r'"(#[0-9a-fA-F]{6})"', text):
