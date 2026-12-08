@@ -9,9 +9,10 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from ephemeros import themes
-from ephemeros.runner import CommandResult
+from ephemeros.runner import CommandResult, EphemerosError
 
 ROOT = Path(__file__).resolve().parents[1]
 SDDM_ASSET = ROOT / "system/sddm/10-ephemeros.conf"
@@ -101,8 +102,30 @@ class ConstantsTests(unittest.TestCase):
     def test_grub_palettes_are_distinct(self) -> None:
         self.assertEqual(
             set(themes.GRUB_PRESET_PALETTES),
-            {"golden", "casual", "work", "focus-niri", "plain-hyprland", "unified"},
+            {
+                "golden",
+                "casual",
+                "work",
+                "focus-niri",
+                "plain-hyprland",
+                "unified",
+            }
+            | set(themes.THEME_PALETTES),
         )
+        self.assertEqual(
+            [palette.palette_id for palette in themes.list_palettes()],
+            ["editorial-light", "nordic-frost", "terracotta-warm", "midnight-indigo"],
+        )
+        self.assertEqual(themes.DEFAULT_PALETTE, "nordic-frost")
+        self.assertIs(themes.get_palette("nordic-frost"), themes.THEME_PALETTES["nordic-frost"])
+        with self.assertRaises(KeyError):
+            themes.get_palette("nope")
+        for palette_id, theme in themes.THEME_PALETTES.items():
+            mirror = themes.GRUB_PRESET_PALETTES[palette_id]
+            self.assertEqual(mirror.background, theme.bg, palette_id)
+            self.assertEqual(mirror.foreground, theme.fg, palette_id)
+            self.assertEqual(mirror.accent, theme.accent, palette_id)
+            self.assertEqual(mirror.selected_foreground, theme.selected_fg, palette_id)
         backgrounds = [p.background for p in themes.GRUB_PRESET_PALETTES.values()]
         self.assertEqual(len(backgrounds), len(set(backgrounds)))
         for palette in themes.GRUB_PRESET_PALETTES.values():
@@ -113,6 +136,51 @@ class ConstantsTests(unittest.TestCase):
                 palette.selected_foreground,
             ):
                 self.assertIsNotNone(HEX_COLOR.fullmatch(value), value)
+
+
+class RenderGrubThemeTxtTests(unittest.TestCase):
+    def _assert_valid(self, text: str) -> None:
+        self.assertNotIn(";", text)
+        self.assertEqual(text.count("{"), text.count("}"))
+        self.assertIn("+ boot_menu {", text)
+        self.assertIn("@TIMEOUT_NOTIFICATION_LONG@", text)
+        for colour in re.findall(r'"(#[0-9a-fA-F]{6})"', text):
+            self.assertIsNotNone(HEX_COLOR.fullmatch(colour))
+
+    def test_legacy_colour_only_theme(self) -> None:
+        text = themes.render_grub_theme_txt("golden")
+        self._assert_valid(text)
+        self.assertIn('desktop-color: "#141007"', text)
+        self.assertIn('terminal-font: "Fixed 16"', text)
+        self.assertNotIn("background.png", text)
+        self.assertNotIn("panel_*.png", text)
+
+    def test_with_assets_references_bespoke_files(self) -> None:
+        text = themes.render_grub_theme_txt("midnight-indigo", with_assets=True)
+        self._assert_valid(text)
+        self.assertIn('desktop-image: "background.png"', text)
+        self.assertIn('file = "logo.png"', text)
+        self.assertIn('item_pixmap_style = "panel_*.png"', text)
+        self.assertIn('selected_item_pixmap_style = "select_*.png"', text)
+        self.assertIn("Ephemeros Regular", text)
+        self.assertIn(
+            f'desktop-color: "{themes.THEME_PALETTES["midnight-indigo"].bg}"', text
+        )
+
+    def test_palette_id_overrides_theme_name(self) -> None:
+        text = themes.render_grub_theme_txt("casual", palette_id="editorial-light")
+        self._assert_valid(text)
+        self.assertIn(
+            f'desktop-color: "{themes.THEME_PALETTES["editorial-light"].bg}"', text
+        )
+
+    def test_unknown_theme_and_palette_codes(self) -> None:
+        with self.assertRaises(themes.ThemeError) as ctx:
+            themes.render_grub_theme_txt("nope")
+        self.assertEqual(ctx.exception.code, "INVALID_THEME")
+        with self.assertRaises(themes.ThemeError) as ctx:
+            themes.render_grub_theme_txt("casual", palette_id="nope")
+        self.assertEqual(ctx.exception.code, "INVALID_PALETTE")
 
     def test_theme_error_codes(self) -> None:
         default = themes.ThemeError("boom")
@@ -169,14 +237,28 @@ class InstallSddmThemeTests(unittest.TestCase):
         )
         self.assertEqual(target, self.themes_dir / "sddm-astronaut-theme")
         conf = (target / "theme.conf").read_text(encoding="utf-8")
+        metadata = (target / "metadata.desktop").read_text(encoding="utf-8")
         qml = (target / "Main.qml").read_text(encoding="utf-8")
         self.assertIn("Name=sddm-astronaut-theme", conf)
         self.assertIn("Main=Main.qml", conf)
+        self.assertEqual(metadata, conf)
+        parser = configparser.ConfigParser(interpolation=None, strict=True)
+        parser.optionxform = str
+        parser.read_string(metadata)
+        self.assertEqual(parser["SddmGreeterTheme"]["Name"], "sddm-astronaut-theme")
         self.assertIn("Rectangle", qml)
 
-        first = (target / "theme.conf").read_bytes(), (target / "Main.qml").read_bytes()
+        first = (
+            (target / "theme.conf").read_bytes(),
+            (target / "metadata.desktop").read_bytes(),
+            (target / "Main.qml").read_bytes(),
+        )
         themes.install_sddm_theme("astronaut", themes_dir=self.themes_dir, offline=True)
-        second = (target / "theme.conf").read_bytes(), (target / "Main.qml").read_bytes()
+        second = (
+            (target / "theme.conf").read_bytes(),
+            (target / "metadata.desktop").read_bytes(),
+            (target / "Main.qml").read_bytes(),
+        )
         self.assertEqual(first, second)
 
     def test_offline_unknown_theme(self) -> None:
@@ -307,12 +389,14 @@ class SetGrubThemeModeTests(unittest.TestCase):
         self.root = Path(self._tmp.name)
         self.boot = self.root / "boot"
         self.persist = self.root / "persist"
-        self.theme_txt = self.boot / "grub/themes/ephemeros/theme.txt"
+        self.theme_dir = self.boot / "grub/themes/ephemeros"
+        self.theme_txt = self.theme_dir / "theme.txt"
         self.cfg = self.boot / "grub/ephemeros-theme.cfg"
 
     def _set(self, mode: str, **kwargs):
         kwargs.setdefault("persist_dir", self.persist)
         kwargs.setdefault("boot_dir", self.boot)
+        kwargs.setdefault("with_assets", False)
         return themes.set_grub_theme_mode(mode, **kwargs)
 
     def test_invalid_mode(self) -> None:
@@ -325,11 +409,17 @@ class SetGrubThemeModeTests(unittest.TestCase):
             self._set("preset-sync", preset="nonexistent")
         self.assertEqual(ctx.exception.code, "INVALID_THEME")
 
+    def test_invalid_palette(self) -> None:
+        with self.assertRaises(themes.ThemeError) as ctx:
+            self._set("preset-sync", preset="work", palette="nonexistent")
+        self.assertEqual(ctx.exception.code, "INVALID_PALETTE")
+
     def test_preset_sync_per_preset(self) -> None:
         for preset in ("casual", "work", "focus-niri"):
             with self.subTest(preset=preset):
                 result = self._set("preset-sync", preset=preset)
                 self.assertEqual(result.theme_name, preset)
+                self.assertEqual(result.palette, preset)
                 text = self.theme_txt.read_text(encoding="utf-8")
                 self.assertIn(
                     f'desktop-color: "{themes.GRUB_PRESET_PALETTES[preset].background}"',
@@ -338,8 +428,10 @@ class SetGrubThemeModeTests(unittest.TestCase):
                 self.assertIn(f"mode=preset-sync theme={preset}", self.cfg.read_text("utf-8"))
                 mode_file = self.persist / ".state" / "grub_theme_mode"
                 name_file = self.persist / ".state" / "grub_theme_name"
+                palette_file = self.persist / ".state" / "grub_theme_palette"
                 self.assertEqual(mode_file.read_text("utf-8").strip(), "preset-sync")
                 self.assertEqual(name_file.read_text("utf-8").strip(), preset)
+                self.assertEqual(palette_file.read_text("utf-8").strip(), preset)
                 # tmp boot dir is not /boot, so /etc/default/grub stays untouched
                 self.assertIsNone(result.grub_default)
 
@@ -353,14 +445,67 @@ class SetGrubThemeModeTests(unittest.TestCase):
         self.assertEqual(self._set("preset-sync").theme_name, "golden")
         self.assertEqual(self._set("preset-sync", theme_name="plain-hyprland").theme_name, "plain-hyprland")
 
-    def test_unified_mode_matches_asset(self) -> None:
+    def test_unified_mode_keeps_unified_palette(self) -> None:
         result = self._set("unified", preset="work")
         self.assertEqual(result.theme_name, "unified")
+        self.assertEqual(result.palette, "unified")
+        self.assertIn(
+            f'desktop-color: "{themes.GRUB_PRESET_PALETTES["unified"].background}"',
+            self.theme_txt.read_text(encoding="utf-8"),
+        )
+        self.assertEqual(self.persist.joinpath(".state/grub_theme_mode").read_text("utf-8").strip(), "unified")
+        self.assertEqual(self.persist.joinpath(".state/grub_theme_palette").read_text("utf-8").strip(), "unified")
+
+    def test_unified_with_nordic_palette_matches_asset(self) -> None:
+        result = self._set("unified", palette="nordic-frost", with_assets=True)
+        self.assertEqual(result.palette, "nordic-frost")
         self.assertEqual(
             self.theme_txt.read_text(encoding="utf-8"),
             GRUB_ASSET.read_text(encoding="utf-8"),
         )
-        self.assertEqual(self.persist.joinpath(".state/grub_theme_mode").read_text("utf-8").strip(), "unified")
+
+    def test_with_assets_renders_bespoke_files(self) -> None:
+        result = themes.set_grub_theme_mode(
+            "preset-sync",
+            preset="work",
+            palette="midnight-indigo",
+            persist_dir=self.persist,
+            boot_dir=self.boot,
+            with_assets=True,
+        )
+        self.assertEqual(result.palette, "midnight-indigo")
+        names = sorted(path.name for path in self.theme_dir.iterdir())
+        self.assertEqual(
+            names,
+            sorted(
+                [
+                    "theme.txt",
+                    "background.png",
+                    "logo.png",
+                    "ephemeros.pf2",
+                    *[f"panel_{suffix}.png" for suffix in ("nw","n","ne","w","c","e","sw","s","se")],
+                    *[f"select_{suffix}.png" for suffix in ("nw","n","ne","w","c","e","sw","s","se")],
+                ]
+            ),
+        )
+        for png in ("background.png", "logo.png", "panel_nw.png", "select_se.png"):
+            self.assertEqual((self.theme_dir / png).read_bytes()[:8], b"\x89PNG\r\n\x1a\n", png)
+        with (self.theme_dir / "ephemeros.pf2").open("rb") as handle:
+            self.assertEqual(handle.read(4), b"PFF2")
+        text = self.theme_txt.read_text(encoding="utf-8")
+        self.assertNotIn(";", text)
+        self.assertIn('desktop-image: "background.png"', text)
+        self.assertIn('item_pixmap_style = "panel_*.png"', text)
+        self.assertIn(
+            f'desktop-color: "{themes.THEME_PALETTES["midnight-indigo"].bg}"', text
+        )
+        self.assertEqual(len(result.assets), 21)
+        self.assertEqual(result.written[:2], [self.theme_txt, self.cfg])
+        self.assertTrue(all(path in result.written for path in result.assets))
+        self.assertEqual(
+            (self.persist / ".state" / "grub_theme_palette").read_text("utf-8").strip(),
+            "midnight-indigo",
+        )
 
     def test_grub_default_path_update(self) -> None:
         grub_default = self.root / "default-grub"
@@ -410,13 +555,15 @@ class SetGrubThemeModeTests(unittest.TestCase):
         status = themes.get_grub_theme_status(persist_dir=self.persist, boot_dir=self.boot)
         self.assertEqual(status.mode, "preset-sync")
         self.assertEqual(status.theme_name, "golden")
+        self.assertIsNone(status.palette)
         self.assertFalse(status.rendered)
         self.assertFalse(status.persisted)
 
-        self._set("unified")
+        self._set("unified", palette="editorial-light")
         status = themes.get_grub_theme_status(persist_dir=self.persist, boot_dir=self.boot)
         self.assertEqual(status.mode, "unified")
         self.assertEqual(status.theme_name, "unified")
+        self.assertEqual(status.palette, "editorial-light")
         self.assertTrue(status.rendered)
         self.assertTrue(status.persisted)
         self.assertEqual(status.theme_txt, self.theme_txt)
@@ -432,11 +579,157 @@ class SetGrubThemeModeTests(unittest.TestCase):
                 self.cfg,
                 self.persist / ".state" / "grub_theme_mode",
                 self.persist / ".state" / "grub_theme_name",
+                self.persist / ".state" / "grub_theme_palette",
                 target,
             ],
         )
         for path in result.written:
             self.assertTrue(Path(path).exists(), path)
+
+
+class ApplySystemPaletteTests(unittest.TestCase):
+    BASE_YAML = (
+        "version: 1\n"
+        "username: arch\n"
+        "bootloader: grub\n"
+        "grub_theme_mode: preset-sync\n"
+        "sddm_theme: astronaut\n"
+        "auto_reset: false\n"
+        "packages: {}\n"
+        "default_preset: casual\n"
+    )
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.persist = self.root / "persist"
+        self.config = self.root / "blueprint"
+        self.home = self.root / "home"
+        self.boot = self.root / "boot"
+        self.persist.joinpath(".state").mkdir(parents=True)
+        self.config.mkdir()
+        self.home.mkdir()
+        self.boot.mkdir()
+        self.write(self.config / "base.yaml", self.BASE_YAML)
+
+    def write(self, path: Path, text: str) -> Path:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def _apply(self, palette_id: str, **kwargs):
+        kwargs.setdefault("persist_dir", self.persist)
+        kwargs.setdefault("config_dir", self.config)
+        kwargs.setdefault("home_dir", self.home)
+        kwargs.setdefault("run_dots", False)
+        return themes.apply_system_palette(palette_id, **kwargs)
+
+    def test_unknown_palette(self) -> None:
+        with self.assertRaises(themes.ThemeError) as ctx:
+            self._apply("not-a-palette")
+        self.assertEqual(ctx.exception.code, "INVALID_PALETTE")
+
+    def test_updates_base_yaml_and_state(self) -> None:
+        from ephemeros.config import load_base_config
+
+        data = self._apply("terracotta-warm")
+        self.assertEqual(data["palette"], "terracotta-warm")
+        self.assertEqual(data["title"], "Terracotta Warm")
+        base_text = (self.config / "base.yaml").read_text(encoding="utf-8")
+        self.assertIn("theme_palette: terracotta-warm", base_text)
+        self.assertIn("sddm_theme: astronaut", base_text)
+        self.assertIn("default_preset: casual", base_text)
+        self.assertEqual(
+            load_base_config(self.config / "base.yaml").theme_palette, "terracotta-warm"
+        )
+        self.assertEqual(
+            (self.persist / ".state" / "theme_palette").read_text("utf-8").strip(),
+            "terracotta-warm",
+        )
+        # a second apply replaces the line instead of appending one
+        self._apply("midnight-indigo")
+        updated = (self.config / "base.yaml").read_text(encoding="utf-8")
+        self.assertEqual(updated.count("theme_palette:"), 1)
+        self.assertIn("theme_palette: midnight-indigo", updated)
+
+    def test_writes_home_dropins(self) -> None:
+        data = self._apply("editorial-light")
+        dropins = [Path(p) for p in data["dropins"]]
+        for expected in (
+            self.home / ".config/gtk-3.0/gtk.css",
+            self.home / ".config/gtk-4.0/gtk.css",
+            self.home / ".config/dconf/ephemeros-editorial-light.ini",
+            self.home / ".config/kdeglobals",
+            self.home / ".local/share/konsole/ephemeros-editorial-light.colorscheme",
+            self.home / ".config/kitty/ephemeros-editorial-light.conf",
+        ):
+            with self.subTest(dropin=expected.name):
+                self.assertIn(expected, dropins)
+                self.assertTrue(expected.is_file(), expected)
+        self.assertIn("#f6f3ec", (self.home / ".config/gtk-4.0/gtk.css").read_text("utf-8"))
+        self.assertIn("prefer-light", (self.home / ".config/dconf/ephemeros-editorial-light.ini").read_text("utf-8"))
+        self.assertIn("ephemeros-editorial-light", (self.home / ".config/kdeglobals").read_text("utf-8"))
+        self.assertIn(
+            "background #f6f3ec", (self.home / ".config/kitty/ephemeros-editorial-light.conf").read_text("utf-8")
+        )
+
+    def test_refreshes_grub_when_boot_dir_exists(self) -> None:
+        runner = FakeRunner()
+        data = self._apply("nordic-frost", boot_dir=self.boot, runner=runner)
+        theme_txt = self.boot / "grub/themes/ephemeros/theme.txt"
+        self.assertTrue(theme_txt.is_file())
+        self.assertIn('desktop-image: "background.png"', theme_txt.read_text("utf-8"))
+        self.assertTrue((theme_txt.parent / "ephemeros.pf2").is_file())
+        self.assertEqual(data["grub"]["palette"], "nordic-frost")
+        self.assertEqual(data["grub"]["mode"], "preset-sync")
+        self.assertEqual((self.persist / ".state" / "grub_theme_palette").read_text("utf-8").strip(), "nordic-frost")
+        self.assertEqual(runner.calls, [("grub-mkconfig", "-o", str(self.boot / "grub/grub.cfg"))])
+
+    def test_run_grub_false_skips_boot(self) -> None:
+        data = self._apply("nordic-frost", boot_dir=self.boot, run_grub=False)
+        self.assertIsNone(data["grub"])
+        self.assertFalse((self.boot / "grub/themes/ephemeros/theme.txt").exists())
+
+    def test_missing_base_yaml_is_skipped(self) -> None:
+        (self.config / "base.yaml").unlink()
+        data = self._apply("midnight-indigo", boot_dir=None)
+        self.assertIsNone(data["base_yaml"])
+        self.assertIsNone(data["grub"])
+        self.assertEqual(
+            (self.persist / ".state" / "theme_palette").read_text("utf-8").strip(),
+            "midnight-indigo",
+        )
+
+    def test_dotsctl_forwarded_when_installed(self) -> None:
+        runner = FakeRunner()
+        with mock.patch.object(
+            themes.shutil, "which", lambda name: "/usr/local/bin/" + name
+        ):
+            data = self._apply("nordic-frost", boot_dir=None, runner=runner, run_dots=True)
+        self.assertEqual(
+            runner.calls,
+            [("/usr/local/bin/ephemeros-dotsctl", "palette", "set", "nordic-frost")],
+        )
+        self.assertTrue(data["dotsctl"]["installed"])
+        self.assertTrue(data["dotsctl"]["ok"])
+
+    def test_dotsctl_absent_or_failing_never_crashes(self) -> None:
+        with mock.patch.object(themes.shutil, "which", lambda name: None):
+            data = self._apply("nordic-frost", boot_dir=None, run_dots=True)
+        self.assertFalse(data["dotsctl"]["installed"])
+
+        class BoomRunner:
+            def run(self, argv, **kwargs):
+                raise EphemerosError("boom", code="COMMAND_FAILED")
+
+        with mock.patch.object(
+            themes.shutil, "which", lambda name: "/usr/local/bin/" + name
+        ):
+            data = self._apply("nordic-frost", boot_dir=None, runner=BoomRunner(), run_dots=True)
+        self.assertTrue(data["dotsctl"]["installed"])
+        self.assertFalse(data["dotsctl"]["ok"])
+        self.assertIn("boom", data["dotsctl"]["error"])
 
 
 class SystemAssetTests(unittest.TestCase):
@@ -451,15 +744,25 @@ class SystemAssetTests(unittest.TestCase):
 
     def test_grub_theme_asset_is_valid_gfxmenu(self) -> None:
         text = GRUB_ASSET.read_text(encoding="utf-8")
-        self.assertEqual(text, themes.render_grub_theme_txt("unified"))
+        self.assertEqual(text, themes.render_grub_theme_txt("nordic-frost", with_assets=True))
         self.assertEqual(text.count("{"), text.count("}"))
         self.assertGreater(text.count("{"), 2)
-        self.assertIn(f'desktop-color: "{themes.GRUB_PRESET_PALETTES["unified"].background}"', text)
-        self.assertIn(f'selected_item_color = "{themes.GRUB_PRESET_PALETTES["unified"].accent}"', text)
+        nordic = themes.THEME_PALETTES["nordic-frost"]
+        self.assertIn(f'desktop-color: "{nordic.bg}"', text)
+        self.assertIn(f'selected_item_color = "{nordic.selected_fg}"', text)
+        for asset in ("background.png", "logo.png", "panel_*.png", "select_*.png"):
+            self.assertIn(asset, text)
+        self.assertIn("Ephemeros Regular", text)
         for line in text.splitlines():
-            if not line.lstrip().startswith("#"):
-                self.assertNotIn(";", line)
-        for element in ("+ hbox {", "+ boot_menu {", "+ label {"):
+            self.assertNotIn(";", line)
+        for element in (
+            "+ hbox {",
+            "+ boot_menu {",
+            "+ label {",
+            "+ image {",
+            "+ progress_bar {",
+            "+ vbox {",
+        ):
             self.assertIn(element, text)
         self.assertIn("@TIMEOUT_NOTIFICATION_LONG@", text)
         for colour in re.findall(r'"(#[0-9a-fA-F]{6})"', text):

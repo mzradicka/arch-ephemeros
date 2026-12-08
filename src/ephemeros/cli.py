@@ -65,8 +65,11 @@ from .config import (
     validate_preset_name,
 )
 from .dotfiles import apply_dots, diff_dots, reload_desktop, reset_dots
+from .palettes import DEFAULT_PALETTE, list_palettes
 from .sessions import list_sessions, switch_session
 from .themes import (
+    apply_system_palette,
+    get_grub_theme_status,
     get_sddm_status,
     install_sddm_theme,
     list_sddm_themes,
@@ -431,6 +434,16 @@ def _account_summary(ctx: Context) -> dict[str, Any]:
     }
 
 
+def _active_palette(ctx: Context, base: BaseConfig | None = None) -> str:
+    """Persisted ``theme_palette`` state, then ``base.yaml``, then the default."""
+
+    return (
+        ctx.read_state("theme_palette")
+        or (base or ctx.base_or_default()).theme_palette
+        or DEFAULT_PALETTE
+    )
+
+
 def _promote_target(ctx: Context, raw: str) -> Path:
     text = str(raw).strip()
     if text in ("base", "base.yaml"):
@@ -454,6 +467,9 @@ def _promote_target(ctx: Context, raw: str) -> Path:
 def cmd_status(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
     status = get_status(ctx.top_mount, ctx.persist_dir, ctx.runner)
     dots = diff_dots(ctx.home_dir, ctx.state_dir)
+    base = ctx.base_or_default()
+    grub = get_grub_theme_status(persist_dir=ctx.persist_dir, boot_dir=ctx.boot_dir)
+    sddm_theme = ctx.read_state("sddm_theme") or base.sddm_theme or "astronaut"
     return {
         "btrfs": status,
         "dots": {
@@ -466,8 +482,18 @@ def cmd_status(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
         "tutorial": {"disabled": is_tutorial_disabled(ctx.persist_dir)},
         "session": {"active": ctx.read_state("active_session")},
         "themes": {
-            "grub_mode": ctx.read_state("grub_theme_mode") or "preset-sync",
-            "sddm_theme": ctx.read_state("sddm_theme") or "astronaut",
+            "palette": _active_palette(ctx, base),
+            "grub": grub,
+            "grub_mode": ctx.read_state("grub_theme_mode") or grub.mode or "preset-sync",
+            "sddm": {"current": sddm_theme},
+            "sddm_theme": sddm_theme,
+        },
+        "base": {
+            "theme_palette": base.theme_palette,
+            "default_preset": base.default_preset,
+            "bootloader": base.bootloader,
+            "grub_theme_mode": base.grub_theme_mode,
+            "sddm_theme": base.sddm_theme,
         },
         "blueprint_path": ctx.config_dir,
         "persist_dir": ctx.persist_dir,
@@ -608,6 +634,7 @@ def cmd_bootloader_theme(ctx: Context, args: argparse.Namespace) -> dict[str, An
         args.mode,
         preset=args.preset,
         theme_name=args.theme,
+        palette=getattr(args, "palette", None),
         persist_dir=ctx.persist_dir,
         boot_dir=ctx.boot_dir,
         grub_default_path=grub_default,
@@ -615,6 +642,30 @@ def cmd_bootloader_theme(ctx: Context, args: argparse.Namespace) -> dict[str, An
         run_mkconfig=not args.no_mkconfig,
     )
     return asdict(result)
+
+
+def cmd_theme_list(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
+    return {"palettes": list_palettes(), "active": _active_palette(ctx)}
+
+
+def cmd_theme_status(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
+    return {
+        "palette": _active_palette(ctx),
+        "grub": get_grub_theme_status(persist_dir=ctx.persist_dir, boot_dir=ctx.boot_dir),
+    }
+
+
+def cmd_theme_apply(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
+    return apply_system_palette(
+        args.palette,
+        persist_dir=ctx.persist_dir,
+        config_dir=ctx.config_dir,
+        home_dir=ctx.home_dir,
+        boot_dir=ctx.boot_dir,
+        runner=ctx.runner,
+        run_grub=not args.no_grub,
+        run_dots=not args.no_dots,
+    )
 
 
 def _theme_dir_kwargs(args: argparse.Namespace) -> dict[str, Path]:
@@ -1139,11 +1190,45 @@ def build_parser() -> argparse.ArgumentParser:
     boot_theme.add_argument("--preset", help="preset palette to sync in preset-sync mode")
     boot_theme.add_argument("--theme", help="explicit palette name (wins over --preset)")
     boot_theme.add_argument(
+        "--palette",
+        help="explicit colour palette id (nordic-frost, editorial-light, ...)",
+    )
+    boot_theme.add_argument(
         "--grub-default", type=Path, default=None, help="sysconfig file to update GRUB_THEME in"
     )
     boot_theme.add_argument(
         "--no-mkconfig", action="store_true", help="skip running grub-mkconfig"
     )
+
+    theme = _leaf(
+        top,
+        "theme",
+        parents,
+        "theme list",
+        cmd_theme_list,
+        help="the four Ephemeros colour palettes",
+    )
+    theme_sub = theme.add_subparsers(dest="_action", metavar="ACTION", required=True)
+    _leaf(theme_sub, "list", parents, "theme list", cmd_theme_list, help="list palettes")
+    _leaf(
+        theme_sub,
+        "status",
+        parents,
+        "theme status",
+        cmd_theme_status,
+        help="active palette and GRUB theme state",
+    )
+    theme_apply = _leaf(
+        theme_sub,
+        "apply",
+        parents,
+        "theme apply",
+        cmd_theme_apply,
+        help="re-theme GRUB, GTK/KDE and dots with one palette",
+    )
+    theme_apply.add_argument("palette", help="palette id from `theme list`")
+    theme_apply.add_argument("--no-grub", action="store_true", help="skip the GRUB asset refresh")
+    theme_apply.add_argument("--no-dots", action="store_true", help="skip ephemeros-dotsctl")
 
     persist = _leaf(top, "persist", parents, "persist", cmd_persist_list, help="persistent state")
     persist_sub = persist.add_subparsers(dest="_action", metavar="ACTION", required=True)

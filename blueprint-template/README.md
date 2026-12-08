@@ -10,10 +10,9 @@ blueprint-template/
 ├── base.yaml                  # machine defaults (BaseConfig)
 ├── projects.yaml              # persistent git checkouts (ProjectsConfig)
 └── presets/
-    ├── casual/                # Hyprland + Niri, three shell flavours
-    ├── work/                  # Plasma or GNOME, Catppuccin Mocha Dark
-    ├── focus-niri/            # single clean scrolling-tiling Niri session
-    └── plain-hyprland/        # stock Hyprland, Waybar, kitty
+    ├── casual/                # Hyprland + Niri, five shell flavours
+    ├── work/                  # Plasma, GNOME, focus Niri/Hyprland (nordic-frost)
+    └── plain-hyprland/        # curated stock Hyprland, Waybar, kitty
 ```
 
 Each preset is a `preset.yaml` (a `PresetConfig`) plus an optional `dots/`
@@ -23,55 +22,74 @@ mirror `$HOME`. For example `dots/kitty/.config/kitty/kitty.conf` installs to
 
 A preset can also expose **shell variants**. Each variant names a session and
 the dot packages it needs, so one preset can offer several complete desktops.
-For example `casual` ships `lucid`, `caelestia` and `niri` variants.
+For example `casual` ships `ephemeros-dots`, `ephemeros-dots-niri`, `lucid`,
+`caelestia` and `niri` variants.
+
+## Colour palettes
+
+`base.yaml` pins one of the four Ephemeros palettes via `theme_palette`
+(default `nordic-frost`). `ephemeros-ctl theme list|status|apply <id>` switches
+them system-wide: GRUB artwork, GTK/KDE drop-ins, kitty colours and — when
+`ephemeros-dotsctl` is installed — the desktop dots all follow along.
+
+| Palette id        | Character                                        |
+|-------------------|--------------------------------------------------|
+| `editorial-light` | warm paper, ink text, ultramarine accent          |
+| `nordic-frost`    | glacier blue on graphite — the house default      |
+| `terracotta-warm` | clay and ember, the golden-snapshot lineage       |
+| `midnight-indigo` | deep indigo night with a teal counterweight       |
 
 ## Presets
 
 ### `casual` — default
 
-Two Wayland sessions (`hyprland`, `niri`) with a frosted dark-glass Material 3
-look: surface `#11131a`, blue `#89b4fa`, lavender `#cba6f7`, rounded borders.
+Two Wayland sessions (`hyprland`, `niri`) with frosted dark-glass shells:
 
-| Variant    | Session  | Dot packages                                   |
-|------------|----------|------------------------------------------------|
-| `lucid`    | Hyprland | hypr, waybar, fuzzel, swaync, kitty            |
-| `caelestia`| Hyprland | hypr-caelestia, kitty                          |
-| `niri`     | Niri     | niri, waybar-niri, fuzzel, swaync, kitty       |
+| Variant             | Session  | Dot packages                                                  |
+|---------------------|----------|---------------------------------------------------------------|
+| `ephemeros-dots`    | Hyprland | ephemeros-dots, hypr-ephemeros, waybar-ephemeros, fuzzel-ephemeros, swaync-ephemeros, kitty-ephemeros, wlogout-ephemeros |
+| `ephemeros-dots-niri` | Niri   | ephemeros-dots, niri-ephemeros, waybar-ephemeros, fuzzel-ephemeros, swaync-ephemeros, kitty-ephemeros, wlogout-ephemeros |
+| `lucid`             | Hyprland | hypr, waybar, fuzzel, swaync, kitty                             |
+| `caelestia`         | Hyprland | hypr-caelestia, kitty                                           |
+| `niri`              | Niri     | niri, waybar-niri, fuzzel, swaync, kitty                        |
 
-`lucid` and `caelestia` are delivered by upstream installers registered under
-`upstream_installers`. `Super+Return` opens kitty, `Super+P` opens
-`ephemeros-ui`, `Super+D` opens the launcher.
+`ephemeros-dots` is the first Hyprland variant: pre-rendered nordic-frost
+configs (hyprland, waybar, fuzzel, swaync, kitty, wlogout, GTK, wallpaper)
+copied verbatim from the `ephemeros-dots` repo into `-ephemeros`-suffixed
+packages, so applying any variant never maps two packages onto the same
+destination. `lucid` and `caelestia` are delivered by upstream installers
+registered under `upstream_installers`. `Super+Return` opens kitty,
+`Super+Shift+C`/`Super+P` opens `ephemeros-ui`, `Super+D` opens the launcher.
 
 ### `work` — workstation
 
-Sessions `plasma` and `gnome`, themed with **Catppuccin Mocha Dark** (base
-`#1e1e2e`, text `#cdd6f4`, blue `#89b4fa`, mauve `#cba6f7`).
+Sessions `plasma`, `gnome`, `niri` and `hyprland`, themed with the
+**nordic-frost** palette (legacy Catppuccin Mocha drops stay for reference).
+The former standalone `focus-niri` preset is now the `focus-niri` shell
+variant of `work`.
 
-| Variant  | Session | Dot packages                |
-|----------|---------|-----------------------------|
-| `plasma` | Plasma  | plasma, kvantum, konsole, git |
-| `gnome`  | GNOME   | gnome, gtk, kitty, git        |
+| Variant          | Session  | Dot packages                              |
+|------------------|----------|-------------------------------------------|
+| `plasma`         | Plasma   | plasma, kvantum, konsole, git             |
+| `gnome`          | GNOME    | gnome, gtk, kitty, git                    |
+| `focus-niri`     | Niri     | niri, waybar-niri, fuzzel, mako, kitty, tmux, nvim, git |
+| `focus-hyprland` | Hyprland | hypr, waybar, fuzzel, mako, kitty, tmux, nvim, git      |
 
 Ships a KDE color scheme, Kvantum theme, Konsole profile/scheme, dconf and GTK
-3/4 overrides, a Catppuccin kitty theme and an identity-free git config.
-
-### `focus-niri` — deep work
-
-One scrolling-tiling Niri session with a quiet bar and no visual noise:
-`niri`, `waybar`, `fuzzel`, `mako`, `kitty`, `tmux`, `nvim`, `git`. Includes a
-dependency-free Neovim baseline and a compact tmux setup.
+3/4 overrides, a kitty theme and an identity-free git config.
 
 ### `plain-hyprland` — minimal
 
-Stock Hyprland with Waybar and kitty only. Useful as a reference preset and a
-starting point if you want to build your own.
+A curated, quiet Hyprland workstation: tiling rules, Waybar, fuzzel and kitty
+in nordic-frost. Useful as a reference preset and a starting point if you want
+to build your own.
 
 ## base.yaml
 
 `base.yaml` defines the lean system layer shared by every preset: bootloader
-and GRUB/SDDM theme selection, the core pacman set, `paru` from the AUR, the
-protected-package list, and the persistence paths. `default_preset` must name a
-directory under `presets/`.
+and GRUB/SDDM theme selection, the active `theme_palette`, the core pacman
+set, `paru` from the AUR, the protected-package list, and the persistence
+paths. `default_preset` must name a directory under `presets/`.
 
 ## Fork it into your own blueprint repo
 

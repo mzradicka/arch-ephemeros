@@ -1,6 +1,6 @@
-# Casual desktop: two Wayland sessions, three ready-made shell flavours.
+# Casual desktop: two Wayland sessions, five ready-made shell flavours.
 name: casual
-description: Hyprland and Niri with frosted-glass shells (lucid, caelestia, niri).
+description: Hyprland and Niri with the ephemeros-dots, lucid, caelestia and niri shells.
 
 packages:
   pacman:
@@ -11,6 +11,7 @@ packages:
     - swaync
     - kitty
     - swww
+    - wlogout
     - xdg-desktop-portal-hyprland
     - xdg-desktop-portal-gnome
     - hyprpolkitagent
@@ -39,6 +40,28 @@ sessions:
   - niri
 
 shell_variants:
+  ephemeros-dots:
+    session: hyprland
+    description: Pre-rendered ephemeros-dots Hyprland desktop (nordic-frost).
+    dot_packages:
+      - ephemeros-dots
+      - hypr-ephemeros
+      - waybar-ephemeros
+      - fuzzel-ephemeros
+      - swaync-ephemeros
+      - kitty-ephemeros
+      - wlogout-ephemeros
+  ephemeros-dots-niri:
+    session: niri
+    description: Pre-rendered ephemeros-dots Niri desktop (nordic-frost).
+    dot_packages:
+      - ephemeros-dots
+      - niri-ephemeros
+      - waybar-ephemeros
+      - fuzzel-ephemeros
+      - swaync-ephemeros
+      - kitty-ephemeros
+      - wlogout-ephemeros
   lucid:
     session: hyprland
     description: Lucid Hyprland shell with Waybar, fuzzel and swaync.

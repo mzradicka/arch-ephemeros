@@ -966,12 +966,20 @@ class CliTestCase(unittest.TestCase):
         theme_txt = self.boot / "grub" / "themes" / "ephemeros" / "theme.txt"
         self.assertEqual(data["mode"], "unified")
         self.assertEqual(data["theme_name"], "unified")
+        self.assertEqual(data["palette"], "unified")
         self.assertEqual(Path(data["theme_txt"]), theme_txt)
-        self.assertIn("#16121f", theme_txt.read_text())
+        body = theme_txt.read_text()
+        self.assertIn("#16121f", body)
+        # bespoke assets land next to theme.txt
+        self.assertIn('desktop-image: "background.png"', body)
+        self.assertIn('item_pixmap_style = "panel_*.png"', body)
+        self.assertTrue((theme_txt.parent / "background.png").is_file())
+        self.assertTrue((theme_txt.parent / "ephemeros.pf2").is_file())
         self.assertTrue(Path(data["cfg"]).is_file())
         self.assertIsNone(data["grub_default"])
         self.assertEqual((self.persist / ".state" / "grub_theme_mode").read_text().strip(), "unified")
         self.assertEqual((self.persist / ".state" / "grub_theme_name").read_text().strip(), "unified")
+        self.assertEqual((self.persist / ".state" / "grub_theme_palette").read_text().strip(), "unified")
         self.assertTrue(self.runner.ran(f"grub-mkconfig -o {self.boot / 'grub' / 'grub.cfg'}"))
 
         grub_default = self.write(
@@ -997,10 +1005,26 @@ class CliTestCase(unittest.TestCase):
             (self.persist / ".state" / "grub_theme_name").read_text().strip(), "plain-hyprland"
         )
 
+        data = self.data(
+            "bootloader", "theme", "--mode", "unified", "--palette", "editorial-light",
+            "--no-mkconfig",
+        )
+        self.assertEqual(data["palette"], "editorial-light")
+        self.assertIn("#f6f3ec", theme_txt.read_text())
+        self.assertEqual(
+            (self.persist / ".state" / "grub_theme_palette").read_text().strip(),
+            "editorial-light",
+        )
+
         payload = self.envelope("bootloader", "theme", "--mode", "bogus", expect=2)
         self.assertEqual(payload["code"], "INVALID_ARGUMENTS")
         payload = self.envelope("bootloader", "theme", "--mode", "preset-sync", "--theme", "nope", expect=1)
         self.assertEqual(payload["code"], "INVALID_THEME")
+        self.assertEqual(payload["command"], "bootloader theme")
+        payload = self.envelope(
+            "bootloader", "theme", "--mode", "preset-sync", "--palette", "nope", expect=1
+        )
+        self.assertEqual(payload["code"], "INVALID_PALETTE")
         self.assertEqual(payload["command"], "bootloader theme")
 
     def test_sddm_list_status_install_and_switch(self) -> None:
@@ -1169,6 +1193,11 @@ class CliTestCase(unittest.TestCase):
         self.assertIsNone(data["session"]["active"])
         self.assertEqual(data["themes"]["grub_mode"], "preset-sync")
         self.assertEqual(data["themes"]["sddm_theme"], "astronaut")
+        self.assertEqual(data["themes"]["palette"], "nordic-frost")
+        self.assertEqual(data["themes"]["grub"]["mode"], "preset-sync")
+        self.assertFalse(data["themes"]["grub"]["rendered"])
+        self.assertEqual(data["base"]["theme_palette"], "nordic-frost")
+        self.assertEqual(data["base"]["default_preset"], "plain-hyprland")
         for key in ("btrfs", "dots", "account", "blueprint_path", "persist_dir", "top_mount", "dry_run"):
             self.assertIn(key, data)
 
@@ -1179,8 +1208,73 @@ class CliTestCase(unittest.TestCase):
         data = self.data("status")
         self.assertTrue(data["tutorial"]["disabled"])
         self.assertEqual(data["session"]["active"], "hyprland")
-        self.assertEqual(data["themes"], {"grub_mode": "unified", "sddm_theme": "qylock"})
+        themes_block = data["themes"]
+        self.assertEqual(themes_block["grub_mode"], "unified")
+        self.assertEqual(themes_block["sddm_theme"], "qylock")
+        self.assertEqual(themes_block["sddm"], {"current": "qylock"})
+        self.assertEqual(themes_block["palette"], "nordic-frost")
+        self.assertEqual(themes_block["grub"]["mode"], "unified")
         self.assertNotIn("PosixPath", json.dumps(data))
+
+    def test_theme_list_and_status(self) -> None:
+        listing = self.data("theme", "list")
+        self.assertEqual(
+            [palette["palette_id"] for palette in listing["palettes"]],
+            ["editorial-light", "nordic-frost", "terracotta-warm", "midnight-indigo"],
+        )
+        self.assertEqual(listing["active"], "nordic-frost")
+        self.assertTrue(listing["palettes"][0]["title"])
+
+        status = self.data("theme", "status")
+        self.assertEqual(status["palette"], "nordic-frost")
+        self.assertEqual(status["grub"]["mode"], "preset-sync")
+        self.assertEqual(status["grub"]["theme_name"], "golden")
+        self.assertIsNone(status["grub"]["palette"])
+        self.assertFalse(status["grub"]["rendered"])
+
+        payload = self.envelope("theme", "apply", "bogus", expect=1)
+        self.assertEqual(payload["code"], "INVALID_PALETTE")
+        self.assertEqual(payload["command"], "theme apply")
+
+    def test_theme_apply_rewrites_base_state_and_grub(self) -> None:
+        with mock.patch("ephemeros.themes.shutil.which", lambda name: None):
+            data = self.data("theme", "apply", "midnight-indigo")
+        self.assertEqual(data["palette"], "midnight-indigo")
+        self.assertEqual(data["title"], "Midnight Indigo")
+        self.assertEqual(data["state_path"], str(self.persist / ".state" / "theme_palette"))
+        self.assertEqual((self.persist / ".state" / "theme_palette").read_text().strip(), "midnight-indigo")
+        base_text = (self.blueprint / "base.yaml").read_text()
+        self.assertIn("theme_palette: midnight-indigo", base_text)
+        self.assertEqual(base_text.count("theme_palette:"), 1)
+
+        theme_txt = self.boot / "grub" / "themes" / "ephemeros" / "theme.txt"
+        self.assertEqual(data["grub"]["mode"], "preset-sync")
+        self.assertEqual(data["grub"]["palette"], "midnight-indigo")
+        self.assertIn("#0f1021", theme_txt.read_text())
+        self.assertIn('desktop-image: "background.png"', theme_txt.read_text())
+        self.assertTrue((theme_txt.parent / "logo.png").is_file())
+        self.assertEqual((self.persist / ".state" / "grub_theme_palette").read_text().strip(), "midnight-indigo")
+        self.assertTrue(self.runner.ran(f"grub-mkconfig -o {self.boot / 'grub' / 'grub.cfg'}"))
+
+        for dropin in (
+            self.home / ".config/gtk-4.0/gtk.css",
+            self.home / ".config/kdeglobals",
+            self.home / ".config/kitty/ephemeros-midnight-indigo.conf",
+        ):
+            with self.subTest(dropin=str(dropin)):
+                self.assertTrue(dropin.is_file(), dropin)
+
+        self.assertFalse(data["dotsctl"]["installed"])
+        status = self.data("status")
+        self.assertEqual(status["themes"]["palette"], "midnight-indigo")
+        self.assertEqual(status["base"]["theme_palette"], "midnight-indigo")
+
+    def test_theme_apply_skips_grub_and_dots(self) -> None:
+        data = self.data("theme", "apply", "editorial-light", "--no-grub", "--no-dots")
+        self.assertIsNone(data["grub"])
+        self.assertIsNone(data["dotsctl"])
+        self.assertFalse((self.boot / "grub" / "themes" / "ephemeros" / "theme.txt").exists())
+        self.assertFalse(any(command.startswith("ephemeros-dotsctl") for command in self.runner.commands()))
 
 
 if __name__ == "__main__":  # pragma: no cover

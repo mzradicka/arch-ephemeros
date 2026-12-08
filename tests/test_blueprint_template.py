@@ -21,7 +21,31 @@ from ephemeros.config import (
 REPO_ROOT = Path(__file__).resolve().parent.parent
 BLUEPRINT = REPO_ROOT / "blueprint-template"
 
-PRESETS = ("casual", "work", "focus-niri", "plain-hyprland")
+PRESETS = ("casual", "work", "plain-hyprland")
+
+CASUAL_VARIANTS = {
+    "ephemeros-dots": {
+        "ephemeros-dots",
+        "hypr-ephemeros",
+        "waybar-ephemeros",
+        "fuzzel-ephemeros",
+        "swaync-ephemeros",
+        "kitty-ephemeros",
+        "wlogout-ephemeros",
+    },
+    "ephemeros-dots-niri": {
+        "ephemeros-dots",
+        "niri-ephemeros",
+        "waybar-ephemeros",
+        "fuzzel-ephemeros",
+        "swaync-ephemeros",
+        "kitty-ephemeros",
+        "wlogout-ephemeros",
+    },
+    "lucid": {"hypr", "waybar", "fuzzel", "swaync", "kitty"},
+    "caelestia": {"hypr-caelestia", "kitty"},
+    "niri": {"niri", "waybar-niri", "fuzzel", "swaync", "kitty"},
+}
 
 # Strings that must never appear in a published blueprint.
 FORBIDDEN_STRINGS = (
@@ -222,6 +246,20 @@ class BlueprintLayoutTests(unittest.TestCase):
             "presets/casual/dots/swaync/.config/swaync/config.json",
             "presets/casual/dots/swaync/.config/swaync/style.css",
             "presets/casual/dots/kitty/.config/kitty/kitty.conf",
+            # casual ephemeros-dots variants (pre-rendered, scoped packages)
+            "presets/casual/dots/ephemeros-dots/.config/ephemeros-dots/wallpaper.png",
+            "presets/casual/dots/ephemeros-dots/.config/gtk-3.0/settings.ini",
+            "presets/casual/dots/ephemeros-dots/.config/gtk-4.0/gtk.css",
+            "presets/casual/dots/hypr-ephemeros/.config/hypr/hyprland.conf",
+            "presets/casual/dots/hypr-ephemeros/.config/hypr/hyprland.lua",
+            "presets/casual/dots/waybar-ephemeros/.config/waybar/config.jsonc",
+            "presets/casual/dots/waybar-ephemeros/.config/waybar/style.css",
+            "presets/casual/dots/fuzzel-ephemeros/.config/fuzzel/fuzzel.ini",
+            "presets/casual/dots/swaync-ephemeros/.config/swaync/config.json",
+            "presets/casual/dots/swaync-ephemeros/.config/swaync/style.css",
+            "presets/casual/dots/kitty-ephemeros/.config/kitty/kitty.conf",
+            "presets/casual/dots/niri-ephemeros/.config/niri/config.kdl",
+            "presets/casual/dots/wlogout-ephemeros/.config/wlogout/layout",
             # work
             "presets/work/preset.yaml",
             "presets/work/dots/plasma/.config/kdeglobals",
@@ -239,17 +277,13 @@ class BlueprintLayoutTests(unittest.TestCase):
             "presets/work/dots/gtk/.config/gtk-4.0/settings.ini",
             "presets/work/dots/kitty/.config/kitty/kitty.conf",
             "presets/work/dots/git/.gitconfig",
-            # focus-niri
-            "presets/focus-niri/preset.yaml",
-            "presets/focus-niri/dots/niri/.config/niri/config.kdl",
-            "presets/focus-niri/dots/waybar/.config/waybar/config.jsonc",
-            "presets/focus-niri/dots/waybar/.config/waybar/style.css",
-            "presets/focus-niri/dots/fuzzel/.config/fuzzel/fuzzel.ini",
-            "presets/focus-niri/dots/mako/.config/mako/config",
-            "presets/focus-niri/dots/kitty/.config/kitty/kitty.conf",
-            "presets/focus-niri/dots/tmux/.config/tmux/tmux.conf",
-            "presets/focus-niri/dots/nvim/.config/nvim/init.lua",
-            "presets/focus-niri/dots/git/.gitconfig",
+            # work integrated the former focus-niri preset as shell variants
+            "presets/work/dots/niri/.config/niri/config.kdl",
+            "presets/work/dots/waybar-niri/.config/waybar/config.jsonc",
+            "presets/work/dots/waybar-niri/.config/waybar/style.css",
+            "presets/work/dots/mako/.config/mako/config",
+            "presets/work/dots/tmux/.config/tmux/tmux.conf",
+            "presets/work/dots/nvim/.config/nvim/init.lua",
         ]
         for relative in expected:
             with self.subTest(relative=relative):
@@ -257,6 +291,12 @@ class BlueprintLayoutTests(unittest.TestCase):
 
     def test_dev_work_preset_removed(self) -> None:
         self.assertFalse((BLUEPRINT / "presets" / "dev-work").exists())
+
+    def test_focus_niri_preset_merged_into_work(self) -> None:
+        self.assertFalse((BLUEPRINT / "presets" / "focus-niri").exists())
+        cfg = load_preset_config(BLUEPRINT / "presets" / "work")
+        self.assertIn("focus-niri", cfg.shell_variants)
+        self.assertIn("focus-hyprland", cfg.shell_variants)
 
     def test_gitignore_covers_local_state_and_secrets(self) -> None:
         lines = {
@@ -278,6 +318,7 @@ class BaseConfigTests(unittest.TestCase):
         self.assertEqual(cfg.bootloader, "grub")
         self.assertEqual(cfg.grub_theme_mode, "preset-sync")
         self.assertEqual(cfg.sddm_theme, "astronaut")
+        self.assertEqual(cfg.theme_palette, "nordic-frost")
         self.assertFalse(cfg.auto_reset)
         self.assertEqual(cfg.default_preset, "casual")
 
@@ -325,11 +366,22 @@ class PresetConfigTests(unittest.TestCase):
         self.assertEqual(cfg.name, "casual")
         self.assertEqual(cfg.default_session, "hyprland")
         self.assertEqual(cfg.sessions, ["hyprland", "niri"])
-        for package in ("hyprland", "niri", "waybar", "fuzzel", "swaync", "kitty", "swww"):
+        for package in ("hyprland", "niri", "waybar", "fuzzel", "swaync", "kitty", "swww", "wlogout"):
             with self.subTest(package=package):
                 self.assertIn(package, cfg.packages.pacman)
         self.assertEqual(sorted(cfg.packages.aur), ["caelestia-cli", "quickshell-git"])
-        self.assertEqual(set(cfg.shell_variants), {"lucid", "caelestia", "niri"})
+        self.assertEqual(set(cfg.shell_variants), set(CASUAL_VARIANTS))
+        self.assertEqual(list(cfg.shell_variants)[0], "ephemeros-dots")
+        self.assertEqual(cfg.shell_variants["ephemeros-dots"].session, "hyprland")
+        self.assertEqual(
+            set(cfg.shell_variants["ephemeros-dots"].dot_packages),
+            CASUAL_VARIANTS["ephemeros-dots"],
+        )
+        self.assertEqual(cfg.shell_variants["ephemeros-dots-niri"].session, "niri")
+        self.assertEqual(
+            set(cfg.shell_variants["ephemeros-dots-niri"].dot_packages),
+            CASUAL_VARIANTS["ephemeros-dots-niri"],
+        )
         self.assertEqual(cfg.shell_variants["lucid"].session, "hyprland")
         self.assertEqual(cfg.shell_variants["lucid"].dot_packages, ["hypr", "waybar", "fuzzel", "swaync", "kitty"])
         self.assertEqual(cfg.shell_variants["lucid"].upstream_installer, "lucid")
@@ -349,11 +401,11 @@ class PresetConfigTests(unittest.TestCase):
         cfg = load_preset_config(BLUEPRINT / "presets" / "work")
         self.assertEqual(cfg.name, "work")
         self.assertEqual(cfg.default_session, "plasma")
-        self.assertEqual(cfg.sessions, ["plasma", "gnome"])
+        self.assertEqual(cfg.sessions, ["plasma", "gnome", "niri", "hyprland"])
         for package in ("plasma-meta", "dolphin", "konsole", "kvantum", "gnome", "nautilus", "kitty"):
             with self.subTest(package=package):
                 self.assertIn(package, cfg.packages.pacman)
-        self.assertEqual(set(cfg.shell_variants), {"plasma", "gnome"})
+        self.assertEqual(set(cfg.shell_variants), {"plasma", "gnome", "focus-niri", "focus-hyprland"})
         self.assertEqual(cfg.shell_variants["plasma"].session, "plasma")
         self.assertEqual(
             cfg.shell_variants["plasma"].dot_packages,
@@ -364,17 +416,16 @@ class PresetConfigTests(unittest.TestCase):
             cfg.shell_variants["gnome"].dot_packages,
             ["gnome", "gtk", "kitty", "git"],
         )
-
-    def test_focus_niri_preset(self) -> None:
-        cfg = load_preset_config(BLUEPRINT / "presets" / "focus-niri")
-        self.assertEqual(cfg.name, "focus-niri")
-        self.assertEqual(cfg.default_session, "niri")
-        self.assertEqual(cfg.sessions, ["niri"])
+        self.assertEqual(cfg.shell_variants["focus-niri"].session, "niri")
         self.assertEqual(
-            cfg.dot_packages,
-            ["niri", "waybar", "fuzzel", "mako", "kitty", "tmux", "nvim", "git"],
+            cfg.shell_variants["focus-niri"].dot_packages,
+            ["niri", "waybar-niri", "fuzzel", "mako", "kitty", "tmux", "nvim", "git"],
         )
-        self.assertEqual(cfg.shell_variants, {})
+        self.assertEqual(cfg.shell_variants["focus-hyprland"].session, "hyprland")
+        self.assertEqual(
+            cfg.shell_variants["focus-hyprland"].dot_packages,
+            ["hypr", "waybar", "fuzzel", "mako", "kitty", "tmux", "nvim", "git"],
+        )
 
     def test_dot_packages_have_directories(self) -> None:
         for preset in PRESETS:
@@ -403,6 +454,22 @@ class PresetConfigTests(unittest.TestCase):
             for name, variant in cfg.shell_variants.items():
                 with self.subTest(preset=preset, variant=name):
                     self.assertIn(variant.session, cfg.sessions)
+
+    def test_shell_variant_plans_have_no_duplicate_destinations(self) -> None:
+        """`dots apply --preset casual --variant <v>` must never hit a clash."""
+
+        from ephemeros.dotfiles import plan_stow_links
+
+        home = Path.home()
+        for preset in PRESETS:
+            preset_dir = BLUEPRINT / "presets" / preset
+            cfg = load_preset_config(preset_dir)
+            for name, variant in cfg.shell_variants.items():
+                with self.subTest(preset=preset, variant=name):
+                    plan = plan_stow_links(preset_dir, home, variant.dot_packages)
+                    self.assertTrue(plan)
+                    sources = sorted(plan.values())
+                    self.assertEqual(len(sources), len(set(sources)))
 
 
 class DotfileSyntaxTests(unittest.TestCase):
@@ -440,7 +507,8 @@ class DotfileSyntaxTests(unittest.TestCase):
             seen += 1
             with self.subTest(file=str(path.relative_to(BLUEPRINT))):
                 assert_braces_balanced(path, line_comments=True)
-        self.assertEqual(seen, 2)
+        # casual/niri, casual/niri-ephemeros and work/niri
+        self.assertEqual(seen, 3)
 
     def test_css_files_are_balanced(self) -> None:
         for path in configured_files():
@@ -498,14 +566,19 @@ class DotfileContentTests(unittest.TestCase):
     def test_niri_bindings(self) -> None:
         configs = [
             self._read("casual", "niri", ".config", "niri", "config.kdl"),
-            self._read("focus-niri", "niri", ".config", "niri", "config.kdl"),
+            self._read("work", "niri", ".config", "niri", "config.kdl"),
+            self._read("casual", "niri-ephemeros", ".config", "niri", "config.kdl"),
         ]
         for conf in configs:
             self.assertIn("Mod+Return", conf)
             self.assertIn('spawn "kitty"', conf)
-            self.assertIn("Mod+P", conf)
             self.assertIn('spawn "ephemeros-ui"', conf)
-            self.assertIn('active-color "#89b4fa"', conf)
+        self.assertIn('active-color "#89b4fa"', configs[0])
+        self.assertIn("Mod+P", configs[0])
+        # nordic-frost re-tinted variants (work + pre-rendered ephemeros-dots)
+        self.assertIn('active-color "#6cc4e8"', configs[1])
+        self.assertIn('color "#6cc4e8ff"', configs[2])
+        self.assertIn("Mod+Shift+C", configs[2])
 
     def test_waybar_jsonc_is_valid_json(self) -> None:
         files = sorted(BLUEPRINT.rglob("waybar/config.jsonc"))
@@ -556,7 +629,7 @@ class DotfileContentTests(unittest.TestCase):
         self.assertIn("137,180,250", colors)
 
     def test_gitconfigs_are_identity_free(self) -> None:
-        for preset in ("work", "focus-niri"):
+        for preset in ("work",):
             path = BLUEPRINT / "presets" / preset / "dots" / "git" / ".gitconfig"
             text = path.read_text(encoding="utf-8")
             with self.subTest(preset=preset):

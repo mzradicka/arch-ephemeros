@@ -6,6 +6,7 @@ hostname: ephemeros
 bootloader: grub
 grub_theme_mode: preset-sync
 sddm_theme: astronaut
+theme_palette: nordic-frost
 auto_reset: false
 default_preset: casual
 
