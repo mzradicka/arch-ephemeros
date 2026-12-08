@@ -45,11 +45,11 @@ without KVM, where it reports `FAIL` instead of hanging.
 ## 2. Getting an ISO
 
 Either build the project ISO (full build needs root + `archiso` on Arch; the
-profile is stamped `0.2.0` by default):
+profile is stamped `0.3.0` by default):
 
 ```bash
 sudo bash scripts/build-iso.sh --out build --work work/iso
-# build/arch-ephemeros-0.2.0-x86_64.iso
+# build/arch-ephemeros-0.3.0-x86_64.iso
 ```
 
 or let the harness fetch a stock Arch ISO:
@@ -61,7 +61,12 @@ scripts/vm-test.sh --mode iso --download-iso
 
 `build-iso.sh` appends `console=ttyS0,115200` to every staged
 `boot/loader/entries/*.conf` and `syslinux/*.conf`, so a project ISO already
-speaks serial on both BIOS and UEFI paths.
+speaks serial on both BIOS and UEFI paths. Note the two live consoles: the
+harness talks to the **serial** `ttyS0` root shell (headless), while a human on
+the same ISO gets root autologin on **`tty1`**, where root's `.bash_profile`
+starts `ephemeros-live-gui`: a minimal `labwc` Wayland session whose autostart
+opens the graphical installer (`ephemeros.nogui=1` on the kernel cmdline keeps
+it console-only). The serial path never depends on the graphical one.
 
 ---
 
@@ -71,29 +76,34 @@ speaks serial on both BIOS and UEFI paths.
 scripts/vm-test.sh --mode iso   --iso <path>            # live-environment smoke test
 scripts/vm-test.sh --mode disk  --iso <path> [--disk build/vm-disk.img]
 scripts/vm-test.sh --mode e2e   --iso <path>            # default mode
+scripts/vm-test.sh --mode gui   [--rebuild]             # interactive desktop VM (SDL)
 ```
 
 | Mode | What it does |
 | --- | --- |
 | `iso` | Boots the ISO, waits for a root shell on the serial console, verifies `ephemeros-ctl --help` answers and/or mounts the `ephemeros` 9p share. Proves the media is bootable and the tooling is on it. |
 | `disk` | Runs the installed-disk verification phases directly against an existing `--disk` (the driver's `_phase_installed_disk`; `e2e` is the full name to use). |
-| `e2e` | The full contract, in order: 1) boot the ISO with a 16 GiB sparse virtio disk plus the repo over 9p; 2) run `bootstrap.sh --disk /dev/vda --bootloader grub --preset casual --vm-serial --unattended` from `/mnt_repo` and wire `serial-getty@ttyS0` root autologin; 3) reboot onto the installed disk — GRUB is installed `--no-nvram --removable`, so OVMF without preserved NVRAM boots it; 4) verify `@live-root`, `@live-home` and `@persist` are mounted, the GRUB layout exists (`/boot/grub/grub.cfg`, `/boot/grub/ephemeros.cfg`, `/etc/grub.d/42_ephemeros`; legacy systemd-boot disks fall back to entry checks), the SDDM drop-in `/etc/sddm.conf.d/10-ephemeros.conf` and the autostart `/etc/xdg/autostart/ephemeros-tutorial.desktop` landed; 5) seed ephemeral files, a persistent project and a NetworkManager profile; 6) live variant switch with `ephemeros-ctl dots apply --preset casual --variant lucid` → `--variant niri` → `dots reset`, asserting the `kitty.conf` / `niri/config.kdl` symlinks appear and disappear; 6b) `tutorial disable` writes the `@persist/.state/tutorial_disabled` marker; 7) schedule a `golden` reset, reboot, assert the ephemeral files are **gone** while the persistent ones — including the tutorial opt-out — **survived**; 8) schedule `preset:work`, reboot, assert `active_baseline` matches, the tutorial is still disabled, persistent files survived, and `~/.config` came back user-owned after `persist prepare`. |
+| `e2e` | The full contract, in order: 1) boot the ISO with a 16 GiB sparse virtio disk plus the repo over 9p; 2) run `bootstrap.sh --disk /dev/vda --bootloader grub --preset casual --vm-serial --unattended` from `/mnt_repo` and wire `serial-getty@ttyS0` root autologin; 3) reboot onto the installed disk — GRUB is installed `--no-nvram --removable`, so OVMF without preserved NVRAM boots it; 4) verify `@live-root`, `@live-home` and `@persist` are mounted, the GRUB layout exists (`/boot/grub/grub.cfg`, `/boot/grub/ephemeros.cfg`, `/etc/grub.d/42_ephemeros`; legacy systemd-boot disks fall back to entry checks), the SDDM astronaut theme is installed, the SDDM drop-in `/etc/sddm.conf.d/10-ephemeros.conf` and the autostart `/etc/xdg/autostart/ephemeros-tutorial.desktop` landed; 5) seed ephemeral files, a persistent project and a NetworkManager profile; 6) live variant switch with `ephemeros-ctl dots apply --preset casual --variant lucid` → `--variant niri` → `dots reset`, asserting the `kitty.conf` / `niri/config.kdl` symlinks appear and disappear; 6b) `tutorial disable` writes the `@persist/.state/tutorial_disabled` marker; 7) schedule a `golden` reset, reboot, assert the ephemeral files are **gone** while the persistent ones — including the tutorial opt-out — **survived**; 8) schedule `preset:work`, reboot, assert `active_baseline` matches, the tutorial is still disabled, persistent files survived, and `~/.config` came back user-owned after `persist prepare`. |
+| `gui` | Human-sized mode: if the disk is absent (or `--rebuild`), provisions it headlessly first via the driver's `install-only` mode (same ISO bootstrap as `e2e`), then launches a **graphical** QEMU (`-display sdl,gl=on`, virtio-vga-gl, 4 GiB / 4 vCPUs by default, `QEMU_DISPLAY` / `MEMORY` / `CPUS` overridable) straight into SDDM. Login `arch` / `arch` (override with `VM_GUI_PASSWORD`). Disk default: `build/vm-gui-disk.img`. |
 
 ### Options
 
 | Flag | Meaning |
 | --- | --- |
 | `--iso <path>` | ISO to boot (Arch ISO or `arch-ephemeros` ISO) |
-| `--disk <path>` | guest disk image (default `build/vm-disk.img`) |
+| `--disk <path>` | guest disk image (default `build/vm-disk.img`, `build/vm-gui-disk.img` in `gui` mode) |
+| `--rebuild` | `gui` mode: delete the disk image and re-provision it from scratch |
 | `--download-iso` | fetch `archlinux-x86_64.iso` into `build/` when `--iso` is absent |
 | `--no-kvm` | force TCG emulation (`-machine q35`, no `-cpu host`) |
 | `--direct-kernel` | extract `vmlinuz`/`initramfs` from the ISO with bsdtar and direct-boot with `console=ttyS0,115200 rw archiso_img_dev=cdrom` |
 | `--keep-artifacts` | keep the OVMF vars copy and scratch files |
-| `--memory <mb>` / `--cpus <n>` | guest sizing (defaults 2048 MiB / 2 vCPUs) |
+| `--memory <mb>` / `--cpus <n>` | guest sizing (defaults 2048 MiB / 2 vCPUs; 4096 MiB / 4 vCPUs in `gui` mode) |
 | `--preflight` | toolchain + self-check only, no VM |
 
 Environment overrides: `OVMF_CODE_PATH`, `ARCH_LATEST_URL`, `EPH_VM_WORK`
-(scratch directory; defaults next to the ISO, e.g. `build/vm-smoke`).
+(scratch directory; defaults next to the ISO, e.g. `build/vm-smoke`),
+`VM_GUI_PASSWORD` (`gui` login password, default `arch`), `QEMU_DISPLAY`
+(`gui` QEMU display, default `sdl`), `OVMF_VARS_TEMPLATE`.
 
 ---
 
@@ -127,6 +137,12 @@ qemu-system-x86_64
   `(stdout, returncode)` pair regardless of what the guest printed;
 - per-command timeout defaults to 60 s (`iso`) / 180 s (`e2e`); the in-guest
   `bootstrap.sh` step is given a 1800 s budget;
+- before running `bootstrap.sh`, the install phase mounts the repo share (plus
+  a sibling `ephemeros-dots` checkout over a second 9p tag when present) and
+  swaps in a **fast mirrorlist**: `reflector.service` is stopped and
+  `geo.mirror.pkgbuild.com` + the Rackspace mirror are *prepended* to
+  `/etc/pacman.d/mirrorlist`, so pacstrap downloads don't wander off to dead
+  regional mirrors;
 - failures raise `HarnessError` or `SerialTimeout`, and `SerialTimeout` carries
   the last 400 characters of console output for post-mortem reading.
 
@@ -137,7 +153,7 @@ qemu-system-x86_64 -machine q35,accel=kvm -cpu host -m 4096 -smp 2 \
   -display none -serial stdio \
   -drive if=pflash,format=raw,readonly=on,file=/usr/share/ovmf/OVMF_CODE_4M.fd \
   -drive if=pflash,format=raw,file=build/vm-ovmf-vars.fd \
-  -cdrom build/arch-ephemeros-0.2.0-x86_64.iso \
+  -cdrom build/arch-ephemeros-0.3.0-x86_64.iso \
   -netdev user,id=net0 -device virtio-net-pci,netdev=net0
 ```
 

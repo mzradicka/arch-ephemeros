@@ -109,24 +109,43 @@ modes (mirrored in `base.yaml` as `grub_theme_mode`):
 
 ```bash
 sudo ephemeros-ctl bootloader theme --mode preset-sync --preset work
+sudo ephemeros-ctl bootloader theme --mode preset-sync --palette terracotta-warm
 sudo ephemeros-ctl bootloader theme --mode unified
 sudo ephemeros-ctl bootloader theme --mode unified --no-mkconfig
 ```
 
 `bootloader theme` renders `<boot>/grub/themes/ephemeros/theme.txt` plus the
 `ephemeros-theme.cfg` fragment (both managed), persists
-`grub_theme_mode` and `grub_theme_name` under `@persist/.state`, keeps the
-`GRUB_THEME=` line in `/etc/default/grub` in sync (when `--grub-default` is
-given or the boot dir is the real `/boot`), and runs `grub-mkconfig` unless
-`--no-mkconfig`. Palettes live in `GRUB_PRESET_PALETTES` — `golden`, `casual`,
-`work`, `focus-niri`, `plain-hyprland` and `unified` — each a background,
-foreground, accent and selected-foreground triple. The bundled
-`system/grub/themes/ephemeros-unified/theme.txt` is a static fallback seeded by
-the installer; `bootstrap.sh` and `install.sh` copy it to
-`/boot/grub/themes/ephemeros-unified/`. An invalid mode raises `ThemeError`
-(`INVALID_THEME_MODE`), an unknown palette `INVALID_THEME`.
+`grub_theme_mode` / `grub_theme_name` / `grub_theme_palette` under
+`@persist/.state`, keeps the `GRUB_THEME=` line in `/etc/default/grub` in sync
+(when `--grub-default` is given or the boot dir is the real `/boot`), and runs
+`grub-mkconfig` unless `--no-mkconfig`. `--palette <id>` (an explicit
+`editorial-light` / `nordic-frost` / `terracotta-warm` / `midnight-indigo`)
+wins over `--preset`. Palettes live in `GRUB_PRESET_PALETTES` — the four
+Ephemeros colour palettes plus the preset mirrors `golden`, `casual`, `work`,
+`focus-niri`, `plain-hyprland` and the fixed mauve `unified` — each a
+background, foreground, accent and selected-foreground triple.
 
-![Anime GRUB boot menu (credit xandemon/anime-grub-theme)](https://raw.githubusercontent.com/xandemon/anime-grub-theme/main/previews/gojo-satoru.png)
+**Pure-Python artwork (`src/ephemeros/grub_assets.py`).** A gfxmenu theme needs
+PNGs and a bitmap font; GRUB ships neither generator. `grub_assets.py` renders
+the entire theme from stdlib only (`zlib` + `struct`, no Pillow, no cairo, no
+downloads):
+
+- `background.png` — palette-graded soft field + wallpaper scene per resolution;
+- `logo.png` — the Ephemeros mark tinted to the active palette;
+- 9-slice panel tiles — card, button and highlight-pill pieces referenced by
+  `theme.txt`;
+- a **PFF2 font** — GRUB's big-endian bitmap format (`FILE`/`CHIX`/`DATA`
+  sections), assembled glyph-by-glyph from a built-in stroke rasteriser,
+  tagged per `theme.txt` section so each element picks its own size.
+
+`render_grub_assets()` writes it all; `render_theme_txt()` emits the matching
+gfxmenu layout. The bundled `system/grub/themes/ephemeros-unified/theme.txt` is
+a static fallback seeded by the installer; `bootstrap.sh` and `install.sh` copy
+it to `/boot/grub/themes/ephemeros-unified/`. An invalid mode raises
+`ThemeError` (`INVALID_THEME_MODE`), an unknown palette `INVALID_THEME`.
+
+![GRUB boot menu with the bespoke ephemeros theme (real VM capture)](screenshots/grub-menu.png)
 
 ---
 

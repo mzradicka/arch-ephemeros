@@ -6,8 +6,9 @@ The running host is disposable; the blueprint is the thing you keep, review and
 diff. It lives at `/persist/blueprint/` (override with `--config-dir`).
 
 The bundled [`blueprint-template/`](../blueprint-template/README.md) is a
-secret-free starting point with four themed presets: `casual` (default),
-`work`, `focus-niri` and `plain-hyprland`.
+secret-free starting point with three presets — `casual` (default), `work`
+(including the focus tiling sessions) and `plain-hyprland` — all themed by the
+active Ephemeros colour palette (`theme_palette`, default `nordic-frost`).
 
 ---
 
@@ -15,24 +16,21 @@ secret-free starting point with four themed presets: `casual` (default),
 
 ```text
 <persist>/blueprint/
-├── base.yaml                  # BaseConfig — machine defaults
+├── base.yaml                  # BaseConfig — machine defaults (incl. theme_palette)
 ├── projects.yaml              # ProjectsConfig — persistent checkouts
 ├── presets/
-│   ├── casual/                # Hyprland + Niri; shell variants lucid/caelestia/niri
+│   ├── casual/                # Hyprland + Niri; variants ephemeros-dots(-niri)/lucid/caelestia/niri
 │   │   ├── preset.yaml        # PresetConfig
 │   │   └── dots/
-│   │       ├── hypr/.config/hypr/hyprland.conf
-│   │       ├── hypr-caelestia/
-│   │       ├── niri/.config/niri/config.kdl
-│   │       ├── waybar/.config/waybar/{config.jsonc,style.css}
-│   │       └── waybar-niri/  fuzzel/  swaync/  kitty/
-│   ├── work/                  # Plasma + GNOME, Catppuccin Mocha Dark
+│   │       ├── hypr/  hypr-ephemeros/  hypr-caelestia/   # upstream vs ephemeros-dots
+│   │       ├── niri/  niri-ephemeros/            # upstream shell vs ephemeros-dots Niri
+│   │       ├── waybar/  waybar-ephemeros/  waybar-niri/
+│   │       └── fuzzel/  fuzzel-ephemeros/  swaync/  swaync-ephemeros/
+│   │           kitty/  kitty-ephemeros/  wlogout-ephemeros/
+│   ├── work/                  # Plasma + GNOME + focus Niri/Hyprland, Ephemeros-palette themed
 │   │   ├── preset.yaml
-│   │   └── dots/{plasma,kvantum,konsole,gnome,gtk,kitty,git}/
-│   ├── focus-niri/            # single scrolling-tiling Niri session
-│   │   ├── preset.yaml
-│   │   └── dots/{niri,waybar,fuzzel,mako,kitty,tmux,nvim,git}/
-│   └── plain-hyprland/        # stock Hyprland reference
+│   │   └── dots/{plasma,kvantum,konsole,gnome,gtk,hypr,niri,waybar,waybar-niri,fuzzel,mako,tmux,nvim,kitty,git}/
+│   └── plain-hyprland/        # curated minimal Hyprland + Waybar + Fuzzel + Kitty reference
 │       ├── preset.yaml
 │       └── dots/{hypr,waybar,kitty}/
 ├── local/                     # machine-specific overrides (git-ignored)
@@ -57,6 +55,7 @@ missing keys take the documented default.
 | `hostname` | str | `ephemeros` | `bootstrap.sh --hostname` |
 | `bootloader` | `grub` \| `systemd-boot` \| `limine` | `systemd-boot` | `bootloader sync`, `bootstrap.sh --bootloader` (bundled template: `grub`) |
 | `grub_theme_mode` | `preset-sync` \| `unified` | `preset-sync` | `bootloader theme`, `bootstrap.sh` GRUB seeding |
+| `theme_palette` | `editorial-light` \| `nordic-frost` \| `terracotta-warm` \| `midnight-indigo` | `nordic-frost` | `theme apply`: GRUB artwork, GTK/KDE/Kitty drops, SDDM accent and the `ephemeros-dots` palette; overridable at runtime via `@persist/.state/theme_palette` |
 | `sddm_theme` | str | `astronaut` | `sddm switch` default greeter theme (`astronaut`, `qylock` or `silent`) |
 | `auto_reset` | bool | `false` | seeds `@persist/.state/auto_reset` with `--auto-reset` |
 | `default_preset` | preset name | `plain-hyprland` | must name a directory under `presets/` (bundled template: `casual`) |
@@ -117,6 +116,16 @@ optional `upstream_installer` reference and a `description`:
 default_session: hyprland
 sessions: [hyprland, niri]
 shell_variants:
+  ephemeros-dots:
+    session: hyprland
+    dot_packages: [ephemeros-dots, hypr-ephemeros, waybar-ephemeros,
+                   fuzzel-ephemeros, swaync-ephemeros, kitty-ephemeros,
+                   wlogout-ephemeros]
+  ephemeros-dots-niri:
+    session: niri
+    dot_packages: [ephemeros-dots, niri-ephemeros, waybar-ephemeros,
+                   fuzzel-ephemeros, swaync-ephemeros, kitty-ephemeros,
+                   wlogout-ephemeros]
   lucid:
     session: hyprland
     upstream_installer: lucid
@@ -136,6 +145,14 @@ upstream_installers:
     url: https://github.com/caelestia-dots/shell.git
     shell_variant: caelestia
 ```
+
+The default `ephemeros-dots*` variants carry the `-ephemeros` dot packages,
+which the companion [`mzradicka/ephemeros-dots`](https://github.com/mzradicka/ephemeros-dots)
+repo renders from the active palette (`awww` from official Arch handles
+wallpapers, `wlogout` comes from the AUR). The `work` preset follows the same
+pattern with `plasma`, `gnome`, `focus-niri` (Niri) and `focus-hyprland`
+(Hyprland) variants, all re-tinted by the Ephemeros palettes rather than a
+fixed third-party scheme.
 
 `dots apply --preset casual --variant lucid` links exactly that variant's
 `dot_packages` (an explicit `--pkg` list still wins) and records
@@ -283,7 +300,7 @@ tracked YAML — the bundled `dots/git/.gitconfig` only sets behaviour flags.
 
 | Error code | Cause |
 | --- | --- |
-| `CONFIG_VALIDATION_ERROR` | YAML is not a mapping, a required string is missing, a list has the wrong type, `version`/`auth_mode`/`bootloader`/`grub_theme_mode` is invalid |
+| `CONFIG_VALIDATION_ERROR` | YAML is not a mapping, a required string is missing, a list has the wrong type, `version`/`auth_mode`/`bootloader`/`grub_theme_mode`/`theme_palette` is invalid |
 | `INVALID_PRESET_NAME` | preset slug outside `^[a-z0-9][a-z0-9_-]{0,62}$` |
 | `PRESET_NOT_FOUND` | named preset has no directory in the blueprint |
 | `SHELL_VARIANT_NOT_FOUND` | `dots apply --variant` names a variant absent from `shell_variants` |
@@ -314,8 +331,9 @@ template and fails if a preset ever drifts from these rules.
   `dots apply --pkg` can mix them.
 - Offer several desktops from one preset with `shell_variants` (each variant
   binds a session to its own `dot_packages`) instead of duplicating whole
-  presets; the bundled `casual` (lucid/caelestia/niri) and `work`
-  (plasma/gnome) are the reference pattern.
+  presets; the bundled `casual` (ephemeros-dots/ephemeros-dots-niri/lucid/
+  caelestia/niri) and `work` (plasma/gnome/focus-niri/focus-hyprland) are the
+  reference pattern.
 - Prefer `git`-friendly plain files over generated ones; store secrets outside
   the blueprint and reference them from dotfiles by path.
 - Commit presets like code — `blueprint push` messages show up in your machine's

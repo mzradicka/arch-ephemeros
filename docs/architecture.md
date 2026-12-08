@@ -1,8 +1,10 @@
 # Architecture
 
 This document describes how an arch-ephemeros host is put together: the Btrfs
-volume model, the reset state machine, the boot-time hook, the session/theme
-layer, the systemd/polkit integration, and the Python module boundaries.
+volume model, the reset state machine, the boot-time hook, the session/palette
+theme layer, the systemd/polkit integration, and the Python module boundaries
+(including the `ephemeros-installer` live-ISO wizard and the companion
+`ephemeros-dots` dot engine it deploys).
 
 - Command-line details: [`../README.md`](../README.md)
 - Boot entries and kernel parameters: [bootloader.md](bootloader.md)
@@ -26,9 +28,9 @@ layer, the systemd/polkit integration, and the Python module boundaries.
 4. **Persistence is a registry, not a directory habit.** Every bind is declared
    (defaults + `permanent_paths.json`) and materialised as a systemd `.mount`
    unit, so boot order is explicit and no reset has to "restore files".
-5. **Look and feel is persistent state.** The chosen SDDM theme, GRUB theme
-   mode, active session and tutorial opt-out live as small files in
-   `@persist/.state/` — a reset rebuilds the OS but never loses them.
+5. **Look and feel is persistent state.** The chosen SDDM theme, colour
+   palette, GRUB theme mode, active session and tutorial opt-out live as small
+   files in `@persist/.state/` — a reset rebuilds the OS but never loses them.
 6. **No secrets in git.** Identity/credential material lives in
    `/persist/.state/`; the push path scans before and after staging.
 7. **Plain Arch.** Packages come from `core`/`extra` (+ `paru` for declared AUR
@@ -76,10 +78,7 @@ top-level (subvolid=5)
 │   ├── casual-home
 │   ├── work-root
 │   ├── work-home
-│   ├── focus-niri-root
-│   ├── focus-niri-home
-│   ├── plain-hyprland-root
-│   └── plain-hyprland-home
+│   └── plain-hyprland-root      (+ plain-hyprland-home)
 ├── @live-root ────────────────── / (rebuilt at boot)
 ├── @live-home ────────────────── /home (rebuilt at boot)
 └── @persist ──────────────────── /persist
@@ -92,8 +91,10 @@ top-level (subvolid=5)
     │   ├── root_uuid                cached UUID of the root partition
     │   ├── permanent_paths.json     user-added bind registry
     │   ├── sddm_theme               active greeter theme (astronaut|qylock|silent)
+    │   ├── theme_palette            active colour palette (nordic-frost, …)
     │   ├── grub_theme_mode          preset-sync | unified
-    │   ├── grub_theme_name          rendered GRUB palette (e.g. golden, work)
+    │   ├── grub_theme_name          rendered GRUB theme name (e.g. golden, work)
+    │   ├── grub_theme_palette       rendered GRUB palette id (e.g. nordic-frost)
     │   ├── active_session           last selected desktop session
     │   ├── tutorial_disabled        "1" once the welcome tour is opted out
     │   └── local-config.yaml        machine overrides (ignored by git)
@@ -248,8 +249,10 @@ concurrent runs out of each other.
 - A preset can declare **shell variants** (`shell_variants:`). `apply` with a
   `variant` links that variant's `dot_packages` (precedence: *variant* >
   explicit `--pkg` > preset `dot_packages`), so one preset can offer several
-  complete desktops (e.g. `casual` → `lucid`/`caelestia`/`niri`). The chosen
-  variant is journalled as `active_variant`.
+  complete desktops (e.g. `casual` →
+  `ephemeros-dots`/`ephemeros-dots-niri`/`lucid`/`caelestia`/`niri`, `work` →
+  `plasma`/`gnome`/`focus-niri`/`focus-hyprland`). The chosen variant is
+  journalled as `active_variant`.
 - `apply` unlinks what the previous package set linked, symlinks the new tree,
   and journals the mapping in `~/.local/state/ephemeros/active-dots.json`.
 - Existing non-managed files are moved into a backup store
@@ -282,15 +285,26 @@ writable), resolves which preset/variant owns the session and re-stows the
 matching dot packages through `apply_dots`, ending with a live reload. The CLI
 wraps it as `session list` / `session switch`.
 
-### 8.2 GRUB and SDDM themes (`src/ephemeros/themes.py`)
+### 8.2 Colour palettes and GRUB/SDDM themes (`src/ephemeros/palettes.py`, `themes.py`, `grub_assets.py`)
 
-- **GRUB gfxmenu** — `set_grub_theme_mode` renders
+- **4-palette engine** — `THEME_PALETTES` in `palettes.py` defines
+  `editorial-light`, `nordic-frost` (default), `terracotta-warm` and
+  `midnight-indigo`. `apply_system_palette` (`ephemeros-ctl theme apply <id>`)
+  records the choice in `base.yaml` / `@persist/.state/theme_palette` and
+  re-themes in one step: GRUB artwork (via `grub_assets`), GTK 3/4,
+  KDE/Kvantum/Konsole colour schemes, GNOME CSS, Kitty colours and the
+  `ephemeros-dots` renderer (`--no-grub` / `--no-dots` skip parts).
+- **Bespoke GRUB gfxmenu** — `set_grub_theme_mode` renders
   `<boot>/grub/themes/ephemeros/theme.txt` and `ephemeros-theme.cfg` from a
-  `GRUB_PRESET_PALETTES` entry, persists `grub_theme_mode` / `grub_theme_name`
-  under `@persist/.state`, keeps `GRUB_THEME=` in `/etc/default/grub` in sync
-  and (optionally) runs `grub-mkconfig`. Mode `preset-sync` adopts the active
-  preset's palette; mode `unified` freezes the one `unified` palette for every
-  entry.
+  `GRUB_PRESET_PALETTES` entry (the four colour palettes plus
+  `golden`/`casual`/`work`/`focus-niri`/`plain-hyprland`/`unified` mirrors),
+  persists `grub_theme_mode` / `grub_theme_name` / `grub_theme_palette` under
+  `@persist/.state`,
+  keeps `GRUB_THEME=` in `/etc/default/grub` in sync and (optionally) runs
+  `grub-mkconfig`. Mode `preset-sync` adopts the active preset's palette;
+  mode `unified` freezes the one `unified` palette for every entry. All PNG
+  artwork and the PFF2 font are generated in pure Python by
+  `grub_assets.py` — no image libraries, no downloads.
 - **SDDM greeter** — three upstream Qt6 themes are known in
   `SDDM_THEME_SPECS`: `astronaut` (Keyitdev), `qylock` (Darkkal44) and
   `silent` (uiriansan). `install_sddm_theme` clones (or updates) the upstream
@@ -301,9 +315,9 @@ wraps it as `session list` / `session switch`.
   (`INVALID_THEME`), switching an uninstalled theme raises `THEME_NOT_INSTALLED`
   unless `--allow-uninstalled`.
 
-The CLI exposes `bootloader theme`, `sddm list|status|install|switch` and
-`session list|switch`; the GUI's "Desktop Session, SDDM & GRUB" box drives the
-same verbs (privileged ones via `pkexec`).
+The CLI exposes `bootloader theme`, `theme list|status|apply`,
+`sddm list|status|install|switch` and `session list|switch`; the GUI's
+"Themes & Boot" section drives the same verbs (privileged ones via `pkexec`).
 
 ---
 
@@ -313,18 +327,25 @@ same verbs (privileged ones via `pkexec`).
 src/ephemeros/
 ├── runner.py        CommandRunner protocol, SubprocessRunner, FakeRunner (dry-run/tests)
 ├── config.py        YAML schemas: BaseConfig (bootloader: grub|systemd-boot|limine,
-│                    grub_theme_mode, sddm_theme), PresetConfig (default_session,
+│                    grub_theme_mode, sddm_theme, theme_palette), PresetConfig (default_session,
 │                    sessions, shell_variants, upstream_installers), ProjectsConfig,
 │                    AccountConfig; tutorial opt-out state; atomic_write_text; validation codes
 ├── btrfs.py         volume discovery, reset scheduling, persist bindings + mount units,
 │                    systemd-boot / limine / GRUB entry generation (42_ephemeros grub.d)
 ├── dotfiles.py      stow-style engine, variant-aware journal, backups, multi-desktop reload
 ├── sessions.py      Wayland/X11 session discovery + switch, SDDM last-session mirror
-├── themes.py        switchable GRUB palettes + anime SDDM theme manager
+├── palettes.py      4-palette theme engine (THEME_PALETTES), colour math, GTK/KDE/Kitty
+│                    renderers, pure-stdlib wallpaper PNGs
+├── grub_assets.py   bespoke GRUB gfxmenu artwork: pure-Python PNG canvas + PFF2 font,
+│                    theme.txt rendering — no image libs, no downloads
+├── themes.py        palette application (theme apply), switchable GRUB palettes +
+│                    anime SDDM theme manager
 ├── packages.py      declared-vs-installed diff, cleanup, promote, nspawn golden update
 ├── github_sync.py   blueprint pull/push, gh repos/status/clone, secret gate, account link
 ├── cli.py           argparse tree + strict {"ok", "data"|"error"} envelope
-└── gui.py           PySide6 window/tray + TutorialDialog; CliBridge → `ephemeros-ctl --json`; pkexec
+├── installer_gui.py PySide6 7-step live installer (ephemeros-installer, labwc autostart)
+└── gui.py           PySide6 Control Center (5-section nav, live QSS) + TutorialDialog + tray;
+                     CliBridge → `ephemeros-ctl --json`; pkexec
 ```
 
 Boundaries worth respecting: config validation raises `ConfigValidationError`
