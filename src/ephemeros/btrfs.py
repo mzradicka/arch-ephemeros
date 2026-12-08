@@ -25,6 +25,7 @@ import posixpath
 import pwd
 import re
 import shutil
+import stat
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Literal, Sequence
@@ -68,6 +69,7 @@ __all__ = [
     "add_permanent_path",
     "remove_permanent_path",
     "prepare_persist_dirs",
+    "ensure_persist_shared_permissions",
     "generate_systemd_mount_units",
     "sync_bootloader_entries",
 ]
@@ -727,6 +729,98 @@ def _resolve_owner(owner: str) -> tuple[int, int]:
     return (uid, gid)
 
 
+def _grant_group_rwX(path: Path) -> None:
+    """Add ``g+rwX`` to a *file* (execute only when already executable)."""
+
+    mode = stat.S_IMODE(path.lstat().st_mode)
+    new_mode = mode | stat.S_IRGRP | stat.S_IWGRP
+    if mode & (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH):
+        new_mode |= stat.S_IXGRP
+    if new_mode != mode:
+        os.chmod(path, new_mode)
+
+
+def ensure_persist_shared_permissions(persist_dir: Path, username: str = "") -> list[Path]:
+    """Make the blueprint/state trees group-writable by ``wheel`` (setgid 0o2775).
+
+    ``<persist>/state``, ``<persist>/state/dots`` and, when present,
+    ``<persist>/blueprint`` become group ``wheel`` with setgid ``0o2775`` so the
+    Control Center (a member of ``wheel``) can swap dotfile symlinks it does not
+    own; every entry beneath ``blueprint`` and ``state/dots`` gets the same group
+    and ``g+rwX``. ``.state/account.yaml`` (``0o600``) lives outside these trees
+    and is never touched. Returns the paths that were adjusted; each filesystem
+    mutation is best-effort so the helper is safe to call on mocked / read-only
+    test directories.
+    """
+
+    root = Path(persist_dir)
+    adjusted: list[Path] = []
+    try:
+        gid = grp.getgrnam("wheel").gr_gid
+    except KeyError:
+        gid = -1
+    uid = -1
+    if username:
+        try:
+            uid = pwd.getpwnam(username).pw_uid
+        except KeyError:
+            uid = -1
+
+    def own(path: Path) -> None:
+        try:
+            info = os.lstat(path)
+        except OSError:
+            return
+        if stat.S_ISLNK(info.st_mode):  # never follow symlinks out of the tree
+            return
+        is_dir = stat.S_ISDIR(info.st_mode)
+        try:
+            if uid != -1 or gid != -1:
+                os.lchown(path, uid, gid)
+        except (PermissionError, OSError):
+            pass
+        try:
+            if is_dir:
+                os.chmod(path, 0o2775)
+            else:
+                _grant_group_rwX(path)
+        except (PermissionError, OSError):
+            pass
+        adjusted.append(path)
+
+    state_dir = root / "state"
+    dots_dir = state_dir / "dots"
+    try:
+        dots_dir.mkdir(parents=True, exist_ok=True)
+    except (PermissionError, OSError):
+        pass
+
+    own(state_dir)
+    own(dots_dir)
+
+    blueprint_dir = root / "blueprint"
+    try:
+        blueprint_present = blueprint_dir.is_dir()
+    except (PermissionError, OSError):
+        blueprint_present = False
+    if blueprint_present:
+        own(blueprint_dir)
+
+    for tree_root in ((blueprint_dir,) if blueprint_present else ()) + (dots_dir,):
+        try:
+            walker = os.walk(str(tree_root))
+        except (PermissionError, OSError):
+            continue
+        for dirpath, dirnames, filenames in walker:
+            base = Path(dirpath)
+            for name in dirnames:
+                own(base / name)
+            for name in filenames:
+                own(base / name)
+
+    return adjusted
+
+
 def prepare_persist_dirs(
     persist_dir: Path,
     bindings: Sequence[PersistBinding],
@@ -774,6 +868,11 @@ def prepare_persist_dirs(
                         cur = cur.parent
 
         created.append(src)
+    if os.geteuid() == 0:
+        try:
+            ensure_persist_shared_permissions(root)
+        except (PermissionError, OSError):  # pragma: no cover - mocked test dirs
+            pass
     return created
 
 

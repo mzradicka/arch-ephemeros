@@ -26,7 +26,7 @@ from .config import (
     save_base_config,
     save_preset_config,
 )
-from .runner import CommandRunner, EphemerosError
+from .runner import CommandError, CommandRunner, EphemerosError
 
 __all__ = [
     "CORE_PROTECTED_PACKAGES",
@@ -145,7 +145,19 @@ def get_installed_pacman(runner: CommandRunner) -> tuple[set[str], set[str]]:
     """Return ``(native_explicit, aur_explicit)`` installed on the live system."""
 
     native_all = _names(runner.run(["pacman", "-Qqe"], check=True).stdout)
-    foreign = _names(runner.run(["pacman", "-Qqm"], check=True).stdout)
+    foreign_res = runner.run(["pacman", "-Qqm"], check=False)
+    if foreign_res.returncode == 0:
+        foreign = _names(foreign_res.stdout)
+    elif (
+        foreign_res.returncode == 1
+        and not (foreign_res.stderr or "").strip()
+        and not (foreign_res.stdout or "").strip()
+    ):
+        # pacman -Qqm exits 1 with no output when no foreign packages are
+        # installed; that is an empty set, not an error.
+        foreign = set()
+    else:
+        raise CommandError(foreign_res)
     return native_all - foreign, foreign
 
 

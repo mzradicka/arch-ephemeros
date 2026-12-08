@@ -2,18 +2,24 @@
 
 from __future__ import annotations
 
+import os
 import stat
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from ephemeros.config import (
     BOOTLOADERS,
+    DEFAULT_BLUEPRINT_DIR,
+    DEFAULT_ETC_BLUEPRINT_DIR,
     DEFAULT_LOCAL_ACCOUNT_PATH,
+    DEFAULT_THEME_PALETTE,
     FALLBACK_LOCAL_ACCOUNT_PATH,
     GRUB_THEME_MODES,
     PRESET_NAME_RE,
+    THEME_PALETTE_IDS,
     TUTORIAL_DISABLED_STATE,
     AccountConfig,
     BaseConfig,
@@ -31,6 +37,9 @@ from ephemeros.config import (
     load_preset_config,
     load_projects_config,
     resolve_account_path,
+    resolve_blueprint_dir,
+    resolve_dots_state_dir,
+    resolve_invoking_user,
     save_account_config,
     save_base_config,
     save_preset_config,
@@ -165,6 +174,28 @@ class BaseConfigTests(ConfigTestCase):
     def test_bad_packages_shape(self) -> None:
         with self.assertRaises(ConfigValidationError):
             BaseConfig.from_dict({"packages": {"pacman": "git"}})
+
+    def test_theme_palette_default_and_round_trip(self) -> None:
+        self.assertEqual(BaseConfig().theme_palette, DEFAULT_THEME_PALETTE)
+        self.assertIn(DEFAULT_THEME_PALETTE, THEME_PALETTE_IDS)
+        cfg = BaseConfig(theme_palette="midnight-indigo")
+        path = self.tmp / "base.yaml"
+        save_base_config(path, cfg)
+        self.assertEqual(load_base_config(path), cfg)
+        self.assertEqual(BaseConfig.from_dict(cfg.to_dict()).theme_palette, "midnight-indigo")
+
+    def test_legacy_base_yaml_without_palette_still_loads(self) -> None:
+        path = self.tmp / "base.yaml"
+        path.write_text("version: 1\nusername: bob\n", encoding="utf-8")
+        cfg = load_base_config(path)
+        self.assertEqual(cfg.theme_palette, DEFAULT_THEME_PALETTE)
+
+    def test_unknown_theme_palette_rejected(self) -> None:
+        with self.assertRaises(ConfigValidationError) as ctx:
+            BaseConfig.from_dict({"theme_palette": "dracula"})
+        self.assertIn("theme_palette", str(ctx.exception))
+        with self.assertRaises(ConfigValidationError):
+            BaseConfig.from_dict({"theme_palette": ""})
 
 
 class PresetConfigTests(ConfigTestCase):
@@ -463,6 +494,166 @@ class ResolveAccountPathTests(ConfigTestCase):
 
     def test_default_constants(self) -> None:
         self.assertEqual(DEFAULT_LOCAL_ACCOUNT_PATH, Path("/persist/.state/account.yaml"))
+        self.assertEqual(DEFAULT_BLUEPRINT_DIR, Path("/persist/blueprint"))
+        self.assertEqual(DEFAULT_ETC_BLUEPRINT_DIR, Path("/etc/ephemeros/blueprint"))
+
+
+class ResolveBlueprintDirTests(ConfigTestCase):
+    def test_explicit_path_wins(self) -> None:
+        custom = self.tmp / "somewhere"
+        self.assertEqual(
+            resolve_blueprint_dir(custom, self.tmp / "persist"), custom
+        )
+
+    def test_persist_blueprint_when_base_yaml_exists(self) -> None:
+        persist = self.tmp / "persist"
+        blueprint = persist / "blueprint"
+        blueprint.mkdir(parents=True)
+        (blueprint / "base.yaml").write_text("version: 1\n", encoding="utf-8")
+        self.assertEqual(resolve_blueprint_dir(None, persist), blueprint)
+
+    def test_persist_blueprint_directory_alone_is_enough(self) -> None:
+        persist = self.tmp / "persist"
+        blueprint = persist / "blueprint"
+        blueprint.mkdir(parents=True)
+        self.assertEqual(resolve_blueprint_dir(None, persist), blueprint)
+
+    def test_falls_back_to_etc_blueprint(self) -> None:
+        etc = self.tmp / "etc-blueprint"
+        etc.mkdir()
+        (etc / "base.yaml").write_text("version: 1\n", encoding="utf-8")
+        with mock.patch("ephemeros.config.DEFAULT_ETC_BLUEPRINT_DIR", etc):
+            self.assertEqual(resolve_blueprint_dir(None, self.tmp / "gone"), etc)
+
+    def test_defaults_to_persist_blueprint_when_nothing_exists(self) -> None:
+        persist = self.tmp / "persist"
+        with mock.patch("ephemeros.config.DEFAULT_ETC_BLUEPRINT_DIR", self.tmp / "no-etc"):
+            self.assertEqual(resolve_blueprint_dir(None, persist), persist / "blueprint")
+
+
+class ResolveInvokingUserTests(ConfigTestCase):
+    def test_unprivileged_reports_current_user(self) -> None:
+        with (
+            mock.patch("os.geteuid", return_value=1000),
+            mock.patch.dict(os.environ, {"USER": "alice"}, clear=False),
+        ):
+            home, username, owner_ids = resolve_invoking_user()
+        self.assertEqual(home, Path.home())
+        self.assertEqual(username, "alice")
+        self.assertIsNone(owner_ids)
+
+    def test_explicit_home_wins_for_unprivileged(self) -> None:
+        target = self.tmp / "home" / "alice"
+        with mock.patch("os.geteuid", return_value=1000):
+            home, username, owner_ids = resolve_invoking_user(target)
+        self.assertEqual(home, target)
+        self.assertIsNone(owner_ids)
+
+    def test_root_with_fake_explicit_home_has_no_owner_ids(self) -> None:
+        fake = self.tmp / "home" / "ephemeros-unittest-user-9f3c"
+        with mock.patch("os.geteuid", return_value=0):
+            home, username, owner_ids = resolve_invoking_user(fake)
+        self.assertEqual(home, fake)
+        self.assertIsNone(owner_ids)
+
+    def test_root_explicit_home_matches_pwd_entry_by_dir(self) -> None:
+        target = self.tmp / "home" / "alice"
+        pw = mock.Mock(pw_dir=str(target), pw_name="alice", pw_uid=1000, pw_gid=100)
+        with (
+            mock.patch("os.geteuid", return_value=0),
+            mock.patch("pwd.getpwall", return_value=[pw]),
+        ):
+            home, username, owner_ids = resolve_invoking_user(target)
+        self.assertEqual(home, target)
+        self.assertEqual(username, "alice")
+        self.assertEqual(owner_ids, (1000, 100))
+
+    def test_root_uses_pkexec_uid_first(self) -> None:
+        pw = mock.Mock(pw_dir="/home/alice", pw_name="alice", pw_uid=1000, pw_gid=1000)
+        with (
+            mock.patch("os.geteuid", return_value=0),
+            mock.patch.dict(os.environ, {"PKEXEC_UID": "1000", "SUDO_UID": "1001"}, clear=True),
+            mock.patch("pwd.getpwuid", return_value=pw) as getpwuid,
+        ):
+            home, username, owner_ids = resolve_invoking_user()
+        getpwuid.assert_called_once_with(1000)
+        self.assertEqual(home, Path("/home/alice"))
+        self.assertEqual(username, "alice")
+        self.assertEqual(owner_ids, (1000, 1000))
+
+    def test_root_skips_uid_zero_and_falls_back_to_sudo_user(self) -> None:
+        pw = mock.Mock(pw_dir="/home/bob", pw_name="bob", pw_uid=1001, pw_gid=100)
+        with (
+            mock.patch("os.geteuid", return_value=0),
+            mock.patch.dict(
+                os.environ, {"PKEXEC_UID": "0", "SUDO_UID": "0", "SUDO_USER": "bob"}, clear=True
+            ),
+            mock.patch("pwd.getpwnam", return_value=pw),
+        ):
+            home, username, owner_ids = resolve_invoking_user()
+        self.assertEqual(home, Path("/home/bob"))
+        self.assertEqual(username, "bob")
+        self.assertEqual(owner_ids, (1001, 100))
+
+    def test_root_base_username_requires_existing_dir(self) -> None:
+        real_home = self.tmp / "home" / "carol"
+        real_home.mkdir(parents=True)
+        pw = mock.Mock(pw_dir=str(real_home), pw_name="carol", pw_uid=1002, pw_gid=100)
+        with (
+            mock.patch("os.geteuid", return_value=0),
+            mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch("pwd.getpwnam", return_value=pw),
+        ):
+            home, username, owner_ids = resolve_invoking_user(base_username="carol")
+        self.assertEqual(home, real_home)
+        self.assertEqual(username, "carol")
+        self.assertEqual(owner_ids, (1002, 100))
+
+        ghost = mock.Mock(pw_dir=str(self.tmp / "missing"), pw_name="dave", pw_uid=1003, pw_gid=0)
+        with (
+            mock.patch("os.geteuid", return_value=0),
+            mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch("pwd.getpwnam", return_value=ghost),
+        ):
+            home, username, owner_ids = resolve_invoking_user(base_username="dave")
+        self.assertEqual(home, Path.home())
+        self.assertIsNone(username)
+        self.assertIsNone(owner_ids)
+
+
+class ResolveDotsStateDirTests(ConfigTestCase):
+    def test_persist_state_dots_when_writable(self) -> None:
+        persist = self.tmp / "persist"
+        (persist / "state").mkdir(parents=True)
+        with mock.patch("os.geteuid", return_value=1000):
+            path = resolve_dots_state_dir(self.tmp / "home", persist)
+        self.assertEqual(path, persist / "state" / "dots")
+
+    def test_xdg_state_home_fallback_for_users(self) -> None:
+        persist = self.tmp / "missing-persist"
+        xdg = self.tmp / "xdg-state"
+        with mock.patch("os.geteuid", return_value=1000):
+            path = resolve_dots_state_dir(
+                self.tmp / "home", persist, env={"XDG_STATE_HOME": str(xdg)}
+            )
+        self.assertEqual(path, xdg / "ephemeros")
+
+    def test_relative_xdg_state_home_is_ignored(self) -> None:
+        home = self.tmp / "home"
+        with mock.patch("os.geteuid", return_value=1000):
+            path = resolve_dots_state_dir(
+                home, self.tmp / "missing-persist", env={"XDG_STATE_HOME": "relative/path"}
+            )
+        self.assertEqual(path, home / ".local" / "state" / "ephemeros")
+
+    def test_root_without_writable_persist_falls_back_to_home_tree(self) -> None:
+        home = self.tmp / "home"
+        with (
+            mock.patch("os.geteuid", return_value=0),
+            mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(self.tmp / "xdg")}, clear=False),
+        ):
+            path = resolve_dots_state_dir(home, self.tmp / "missing-persist")
+        self.assertEqual(path, home / ".local" / "state" / "ephemeros")
 
 
 if __name__ == "__main__":

@@ -48,6 +48,10 @@ PRESETS_DIRNAME = "presets"
 STATE_DIRNAME = ".state"
 ACTIVE_SESSION_FILENAME = "active_session"
 
+# Newer blueprints fold these standalone preset names into a host preset as a
+# shell variant of the same name (e.g. ``focus-niri`` lives in ``work``).
+INTEGRATED_VARIANT_PRESETS: dict[str, str] = {"focus-niri": "work"}
+
 SessionType = Literal["wayland", "x11"]
 
 
@@ -278,17 +282,33 @@ def _preset_supports_session(preset_dir: Path, session_id: str) -> bool:
     return any(variant.session == session_id for variant in cfg.shell_variants.values())
 
 
+def _variant_known(preset_dir: Path, name: str) -> bool:
+    cfg = _load_quietly(preset_dir)
+    return cfg is not None and name in cfg.shell_variants
+
+
 def _resolve_session_preset(
     config_dir: Path, session_id: str, preset: str | None, state_dir: Path
-) -> Path | None:
-    """Explicit preset, else the active dot preset, else first declaring it."""
+) -> tuple[Path | None, str | None]:
+    """Explicit preset, else the active dot preset, else first declaring it.
+
+    Returns ``(preset_dir, forced_variant)``.  Newer blueprints integrate
+    ``focus-niri`` as a shell variant of the ``work`` preset; when the legacy
+    standalone directory is gone the request maps cleanly onto
+    ``("work", variant or "focus-niri")``.
+    """
 
     root = Path(config_dir) / PRESETS_DIRNAME
     if preset is not None:
         candidate = root / preset
         if not (candidate / dotfiles.PRESET_FILENAME).is_file():
+            host_name = INTEGRATED_VARIANT_PRESETS.get(preset)
+            if host_name is not None:
+                host = root / host_name
+                if (host / dotfiles.PRESET_FILENAME).is_file() and _variant_known(host, preset):
+                    return host, preset
             raise SessionError(f"preset {preset!r} not found", code="PRESET_NOT_FOUND")
-        return candidate
+        return candidate, None
 
     active = dotfiles._load_state(Path(state_dir)).active_preset
     if active:
@@ -296,12 +316,12 @@ def _resolve_session_preset(
         if (candidate / dotfiles.PRESET_FILENAME).is_file() and _preset_supports_session(
             candidate, session_id
         ):
-            return candidate
+            return candidate, None
 
     for _, candidate in _iter_preset_dirs(config_dir):
         if _preset_supports_session(candidate, session_id):
-            return candidate
-    return None
+            return candidate, None
+    return None, None
 
 
 def _resolve_variant_for_session(preset_dir: Path, session_id: str) -> str | None:
@@ -332,13 +352,16 @@ def switch_session(
     wayland_dir: Path = DEFAULT_WAYLAND_SESSIONS_DIR,
     x11_dir: Path = DEFAULT_X11_SESSIONS_DIR,
     runner: CommandRunner | None = None,
+    owner_ids: tuple[int, int] | None = None,
 ) -> SessionSwitchResult:
     """Make *session_id* the active session and re-stow its dotfiles.
 
     The selection is journaled in ``<persist_dir>/.state/active_session`` and
     mirrored into SDDM's ``state.conf`` when that path is writable (or lives
     outside ``/var``, e.g. in tests).  The dot-packages applied are those of
-    the resolved preset's shell variant bound to this session.
+    the resolved preset's shell variant bound to this session.  *owner_ids*
+    (from a ``pkexec`` invocation) keeps created dotfiles owned by the invoking
+    desktop user instead of root.
     """
 
     if not isinstance(session_id, str) or not PRESET_NAME_RE.match(session_id):
@@ -363,11 +386,13 @@ def switch_session(
     applied_preset: str | None = None
     applied_variant: str | None = variant
     if apply_dotfiles:
-        preset_dir = _resolve_session_preset(
+        preset_dir, forced_variant = _resolve_session_preset(
             Path(config_dir), session_id, preset, Path(state_dir)
         )
         if preset_dir is not None:
             applied_preset = preset_dir.name
+            if applied_variant is None:
+                applied_variant = forced_variant
             if applied_variant is None:
                 applied_variant = _resolve_variant_for_session(preset_dir, session_id)
             result = apply_dots(
@@ -377,6 +402,7 @@ def switch_session(
                 variant=applied_variant,
                 reload_hyprland=reload,
                 runner=runner or SubprocessRunner(),
+                owner_ids=owner_ids,
             )
             dots_linked = result.linked
             reloaded = result.reloaded_components

@@ -57,6 +57,9 @@ from .config import (
     load_preset_config,
     load_projects_config,
     resolve_account_path,
+    resolve_blueprint_dir,
+    resolve_dots_state_dir,
+    resolve_invoking_user,
     set_tutorial_disabled,
     tutorial_state_path,
     validate_preset_name,
@@ -228,20 +231,43 @@ class Context:
     boot_dir: Path = DEFAULT_BOOT_DIR
     home_dir: Path = field(default_factory=_default_home)
     state_dir: Path = field(default_factory=default_state_dir)
+    owner_ids: tuple[int, int] | None = None
 
     @classmethod
     def from_namespace(cls, ns: argparse.Namespace) -> "Context":
         dry_run = bool(getattr(ns, "dry_run", False))
+        persist_dir = Path(getattr(ns, "persist_dir", DEFAULT_PERSIST_MOUNT))
+        config_dir = resolve_blueprint_dir(getattr(ns, "config_dir", None), persist_dir)
+
+        base_username: str | None = None
+        try:
+            if (config_dir / "base.yaml").is_file():
+                base_username = load_base_config(config_dir / "base.yaml").username or None
+        except (ConfigValidationError, OSError):
+            base_username = None
+
+        home_dir, _, owner_ids = resolve_invoking_user(
+            getattr(ns, "home_dir", None), base_username=base_username
+        )
+
+        explicit_state = getattr(ns, "state_dir", None)
+        state_dir = (
+            Path(explicit_state)
+            if explicit_state is not None
+            else resolve_dots_state_dir(home_dir, persist_dir)
+        )
+
         return cls(
             runner=build_runner(dry_run),
             dry_run=dry_run,
             json_out=bool(getattr(ns, "json", False)),
-            config_dir=Path(getattr(ns, "config_dir", DEFAULT_BLUEPRINT_DIR)),
-            persist_dir=Path(getattr(ns, "persist_dir", DEFAULT_PERSIST_MOUNT)),
+            config_dir=Path(config_dir),
+            persist_dir=persist_dir,
             top_mount=Path(getattr(ns, "top_mount", DEFAULT_TOP_MOUNT)),
             boot_dir=Path(getattr(ns, "boot_dir", DEFAULT_BOOT_DIR)),
-            home_dir=Path(getattr(ns, "home_dir", _default_home())),
-            state_dir=Path(getattr(ns, "state_dir", default_state_dir())),
+            home_dir=Path(home_dir),
+            state_dir=Path(state_dir),
+            owner_ids=owner_ids,
         )
 
     # -- well-known paths --------------------------------------------------
@@ -306,6 +332,24 @@ class Context:
     def preset_dir(self, name: str) -> Path:
         slug = validate_preset_name(str(name))
         return self.presets_dir / slug
+
+    def resolve_preset(
+        self, name: str | None, variant: str | None = None
+    ) -> tuple[str | None, str | None]:
+        """Map an integrated variant onto its host preset directory.
+
+        Newer blueprints fold ``focus-niri`` into ``presets/work`` as a shell
+        variant; when the legacy standalone directory is gone the request
+        still resolves to ``("work", variant or "focus-niri")``.
+        """
+
+        if name == "focus-niri":
+            legacy = self.preset_dir(name)
+            if not (legacy / "preset.yaml").exists():
+                work = self.preset_dir("work")
+                if (work / "preset.yaml").exists():
+                    return "work", variant or "focus-niri"
+        return name, variant
 
     def preset_config(self, name: str | None):
         if not name:
@@ -634,17 +678,19 @@ def cmd_session_switch(ctx: Context, args: argparse.Namespace) -> dict[str, Any]
     kwargs = _session_dir_kwargs(args)
     if getattr(args, "sddm_state", None) is not None:
         kwargs["sddm_state_path"] = Path(args.sddm_state)
+    preset_name, preset_variant = ctx.resolve_preset(args.preset, args.variant)
     result = switch_session(
         args.session_id,
         config_dir=ctx.config_dir,
         persist_dir=ctx.persist_dir,
         home_dir=ctx.home_dir,
         state_dir=ctx.state_dir,
-        preset=args.preset,
-        variant=args.variant,
+        preset=preset_name,
+        variant=preset_variant,
         apply_dotfiles=not args.no_dots,
         reload=not args.no_reload,
         runner=ctx.runner,
+        owner_ids=ctx.owner_ids,
         **kwargs,
     )
     return asdict(result)
@@ -728,7 +774,8 @@ def cmd_persist_sync(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
 
 
 def cmd_dots_apply(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
-    directory = ctx.preset_dir(args.preset)
+    preset_name, preset_variant = ctx.resolve_preset(args.preset, args.variant)
+    directory = ctx.preset_dir(preset_name)
     if not directory.is_dir():
         raise ConfigValidationError(f"preset not found: {directory}", code="PRESET_NOT_FOUND")
     result = apply_dots(
@@ -736,10 +783,11 @@ def cmd_dots_apply(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
         ctx.home_dir,
         ctx.state_dir,
         packages=list(args.pkg) or None,
-        variant=args.variant,
+        variant=preset_variant,
         conflict_policy=args.conflict_policy,
         reload_hyprland=not args.no_reload,
         runner=ctx.runner,
+        owner_ids=ctx.owner_ids,
     )
     data = asdict(result)
     data["preset_dir"] = directory
@@ -753,6 +801,7 @@ def cmd_dots_reset(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
         restore_backups=not args.no_restore,
         reload_hyprland=not args.no_reload,
         runner=ctx.runner,
+        owner_ids=ctx.owner_ids,
     )
     return asdict(result)
 
@@ -972,9 +1021,11 @@ def _global_flags() -> argparse.ArgumentParser:
     )
     add(
         "--home-dir",
+        "--home",
+        dest="home_dir",
         type=Path,
         default=argparse.SUPPRESS,
-        help="home directory dotfiles are linked into (default: $HOME)",
+        help="home directory dotfiles are linked into (default: invoking user's $HOME)",
     )
     add(
         "--state-dir",
@@ -1440,6 +1491,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         data = handler(ctx, ns)
     except EphemerosError as exc:
         return _failed(command, exc, ctx.json_out, code=exc.code)
+    except PermissionError as exc:
+        return _failed(
+            command,
+            EphemerosError(
+                f"permission denied running {CLI_PROG} {command}: {exc}",
+                code="PERMISSION_DENIED",
+            ),
+            ctx.json_out,
+            code="PERMISSION_DENIED",
+        )
     except Exception as exc:  # noqa: BLE001 - the envelope must stay valid JSON
         return _failed(command, exc, ctx.json_out, code=_UNEXPECTED_CODE)
 

@@ -71,6 +71,8 @@ NIRI_SOCKET_ENV = "NIRI_SOCKET"
 XDG_CURRENT_DESKTOP_ENV = "XDG_CURRENT_DESKTOP"
 KDE_FULL_SESSION_ENV = "KDE_FULL_SESSION"
 NIRI_DAEMONS: tuple[str, ...] = ("waybar", "swaybg", "swaync", "mako")
+# ``/run/user/$UID`` search root for the pkexec session probe (patchable).
+RUNTIME_USER_BASE = Path("/run/user")
 # Never treated as dot-packages when the preset directory doubles as the root.
 EXCLUDED_PACKAGE_NAMES = frozenset({".git", ".github", ".state", "__pycache__"})
 
@@ -273,6 +275,54 @@ def _link_atomic(src: Path, dst: Path) -> None:
         raise
 
 
+def _lchown(path: Path, owner_ids: tuple[int, int] | None) -> None:
+    """``os.lchown`` *path* to *owner_ids*, but only while running as root."""
+
+    if owner_ids is None or os.geteuid() != 0:
+        return
+    uid, gid = owner_ids
+    try:
+        os.lchown(str(path), uid, gid)
+    except OSError:
+        pass
+
+
+def _chown_chain(path: Path, boundary: Path, owner_ids: tuple[int, int] | None) -> None:
+    """Hand *path* and every ancestor below *boundary* to *owner_ids* (root only).
+
+    Covers the parent directories ephemeros created under ``$HOME`` / the state
+    directory as well as the linked file itself, so a ``pkexec`` apply leaves
+    everything owned by the invoking user rather than root.
+    """
+
+    if owner_ids is None or os.geteuid() != 0:
+        return
+    boundary_str = str(boundary)
+    current = path
+    while True:
+        current_str = str(current)
+        if current_str == boundary_str or not current_str.startswith(boundary_str + os.sep):
+            return
+        _lchown(current, owner_ids)
+        if current == current.parent:
+            return
+        current = current.parent
+
+
+def _ancestor_symlink(dst: Path, home: Path) -> Path | None:
+    """Nearest symlinked ancestor of *dst* living under *home* (excluding dst)."""
+
+    current = dst.parent
+    home_str = str(home)
+    while str(current).startswith(home_str + os.sep) and current != home:
+        if current.is_symlink():
+            return current
+        if current == current.parent:
+            break
+        current = current.parent
+    return None
+
+
 # --------------------------------------------------------------------------
 # planning
 # --------------------------------------------------------------------------
@@ -463,10 +513,15 @@ def _classify(dst: Path, src: Path, managed: Mapping[str, str]) -> ConflictReaso
 
 
 def _scan_conflicts(
-    plan: Mapping[Path, Path], managed: Mapping[str, str]
+    plan: Mapping[Path, Path], managed: Mapping[str, str], home: Path | None = None
 ) -> list[DotfileConflict]:
     conflicts: list[DotfileConflict] = []
     for dst in sorted(plan, key=str):
+        if home is not None:
+            ancestor = _ancestor_symlink(dst, home)
+            if ancestor is not None:
+                conflicts.append(DotfileConflict(ancestor, "foreign_symlink"))
+                continue
         reason = _classify(dst, plan[dst], managed)
         if reason is not None:
             conflicts.append(DotfileConflict(dst, reason))
@@ -491,20 +546,45 @@ def _remove_stale_links(
     return removed
 
 
-def _backup(dst: Path, backup_root: Path, state: _DotsState, home: Path) -> tuple[Path, Path]:
+def _backup(
+    dst: Path,
+    backup_root: Path,
+    state: _DotsState,
+    home: Path,
+    owner_ids: tuple[int, int] | None = None,
+) -> tuple[Path, Path]:
     target = _unique(backup_root / _relative_to_home(dst, home))
     stored = state.backups.get(str(dst))
     if stored is None or not _lexists(Path(stored)):
         # first move wins: the journal keeps a path to the pristine original
         state.backups[str(dst)] = str(target)
     _move(dst, target)
+    _chown_chain(target, backup_root.parent.parent, owner_ids)
     return dst, target
+
+
+def _session_default_variant(cfg) -> str | None:
+    """Variant to fall back on: the one bound to ``default_session`` or first."""
+
+    if not cfg.shell_variants:
+        return None
+    if cfg.default_session:
+        for key in sorted(cfg.shell_variants):
+            if cfg.shell_variants[key].session == cfg.default_session:
+                return key
+    return sorted(cfg.shell_variants)[0]
 
 
 def _resolve_variant_packages(
     preset: Path, variant: str | None, packages: Sequence[str] | None
-) -> Sequence[str] | None:
-    """Decide which dot-packages to link (variant > explicit packages > preset)."""
+) -> tuple[Sequence[str] | None, str]:
+    """Decide which dot-packages to link (variant > explicit packages > preset).
+
+    Returns ``(packages, effective_variant)``.  A preset that declares no
+    preset-level ``dot_packages`` but does define shell variants falls back to
+    the variant matching its ``default_session`` (or the first sorted variant)
+    instead of silently linking everything.
+    """
 
     if variant is not None:
         cfg = load_preset_config(preset)
@@ -514,14 +594,19 @@ def _resolve_variant_packages(
                 code="SHELL_VARIANT_NOT_FOUND",
             )
         if packages is not None:
-            return packages
-        return cfg.shell_variants[variant].dot_packages
+            return packages, variant
+        return cfg.shell_variants[variant].dot_packages, variant
     if packages is not None:
-        return packages
+        return packages, ""
     if (preset / PRESET_FILENAME).is_file():
         cfg = load_preset_config(preset)
-        return cfg.dot_packages or None
-    return None
+        if cfg.dot_packages:
+            return cfg.dot_packages, ""
+        fallback = _session_default_variant(cfg)
+        if fallback is not None:
+            return cfg.shell_variants[fallback].dot_packages or None, fallback
+        return None, ""
+    return None, ""
 
 
 def apply_dots(
@@ -534,6 +619,7 @@ def apply_dots(
     conflict_policy: ConflictPolicy = "backup",
     reload_hyprland: bool = True,
     runner: CommandRunner | None = None,
+    owner_ids: tuple[int, int] | None = None,
 ) -> DotfileApplyResult:
     """Stow a preset's dot-packages into *home_dir*.
 
@@ -545,7 +631,14 @@ def apply_dots(
     ``conflict_policy`` decides what happens to pre-existing targets:
     ``"fail"`` aborts before touching anything, ``"backup"`` (default) moves
     them into ``<state_dir>/backups/<preset>/`` so :func:`reset_dots` can put
-    them back, ``"overwrite"`` deletes them.
+    them back, ``"overwrite"`` deletes them.  A symlinked *ancestor* directory
+    (e.g. ``~/.config/hypr``) is handled the same way: unmanaged ones are
+    ``foreign_symlink`` conflicts, managed ones are replaced -- either way the
+    policy decides, so links never get written through a foreign tree.
+
+    When *owner_ids* is given (and we run as root, e.g. under ``pkexec`` from
+    the Control Center) everything created or moved is ``lchown``-ed to that
+    uid/gid so the desktop user keeps write access to its own dotfiles.
     """
 
     if conflict_policy not in CONFLICT_POLICIES:
@@ -559,12 +652,12 @@ def apply_dots(
     state_dir = _abs(state_dir)
     preset_name = preset.name
 
-    resolved_packages = _resolve_variant_packages(preset, variant, packages)
+    resolved_packages, effective_variant = _resolve_variant_packages(preset, variant, packages)
     plan = plan_stow_links(preset, home, resolved_packages)
     state = _load_state(state_dir)
 
     if conflict_policy == "fail":
-        conflicts = _scan_conflicts(plan, state.links)
+        conflicts = _scan_conflicts(plan, state.links, home)
         if conflicts:
             listed = ", ".join(f"{c.reason}: {c.target}" for c in conflicts)
             raise DotfileConflictError(
@@ -576,6 +669,7 @@ def apply_dots(
 
     backup_root = state_dir / BACKUP_DIRNAME / preset_name
     backup_root.mkdir(parents=True, exist_ok=True)
+    _chown_chain(backup_root, state_dir, owner_ids)
 
     linked: list[Path] = []
     backed_up: list[tuple[Path, Path]] = []
@@ -584,6 +678,18 @@ def apply_dots(
     for dst in sorted(plan, key=str):
         src = plan[dst]
         links[str(dst)] = str(src)
+        ancestor = _ancestor_symlink(dst, home)
+        if ancestor is not None:
+            if conflict_policy == "fail":
+                raise DotfileConflictError(
+                    f"dotfile conflict: foreign_symlink: {ancestor}",
+                    conflicts=[DotfileConflict(ancestor, "foreign_symlink")],
+                )
+            if conflict_policy == "backup":
+                backed_up.append(_backup(ancestor, backup_root, state, home, owner_ids))
+            else:
+                _remove_any(ancestor)
+            state.links.pop(str(ancestor), None)
         reason = _classify(dst, src, state.links)
         if reason is None and dst.is_symlink() and _same_target(dst, src):
             linked.append(dst)
@@ -595,10 +701,11 @@ def apply_dots(
                     conflicts=[DotfileConflict(dst, reason)],
                 )
             if conflict_policy == "backup":
-                backed_up.append(_backup(dst, backup_root, state, home))
+                backed_up.append(_backup(dst, backup_root, state, home, owner_ids))
             else:
                 _remove_any(dst)
         _link_atomic(src, dst)
+        _chown_chain(dst, home, owner_ids)
         linked.append(dst)
 
     _save_state(
@@ -607,9 +714,10 @@ def apply_dots(
             active_preset=preset_name,
             links=links,
             backups=state.backups,
-            active_variant=variant or "",
+            active_variant=effective_variant,
         ),
     )
+    _lchown(_state_path(state_dir), owner_ids)
 
     reloaded: list[str] = []
     if reload_hyprland:
@@ -621,7 +729,7 @@ def apply_dots(
         removed=removed,
         backed_up=backed_up,
         reloaded_components=reloaded,
-        variant=variant or "",
+        variant=effective_variant,
     )
 
 
@@ -632,12 +740,15 @@ def reset_dots(
     restore_backups: bool = True,
     reload_hyprland: bool = True,
     runner: CommandRunner | None = None,
+    owner_ids: tuple[int, int] | None = None,
 ) -> DotfileApplyResult:
     """Undo everything recorded in ``active-dots.json``.
 
     Managed symlinks are removed (empty leaf directories pruned, never
     ``$HOME`` or ``~/.config``) and, when *restore_backups* is set, the files
-    that were moved aside are put back.
+    that were moved aside are put back.  With *owner_ids* set (root, i.e. a
+    ``pkexec`` reset) restored files and the freshly written journal are handed
+    back to the invoking user.
     """
 
     home = _abs(home_dir)
@@ -676,9 +787,11 @@ def reset_dots(
             if _lexists(dst):
                 _remove_any(dst)
             _move(backup, dst)
+            _chown_chain(dst, home, owner_ids)
             restored.append((dst, backup))
 
     _save_state(state_dir, _DotsState())
+    _lchown(_state_path(state_dir), owner_ids)
 
     reloaded: list[str] = []
     if reload_hyprland:
@@ -742,6 +855,54 @@ def _restart_daemon(runner: CommandRunner, daemon: str, command_env: dict[str, s
     return True
 
 
+def _pkexec_session_env(
+    environ: Mapping[str, str] | None = None, base: Path | None = None
+) -> dict[str, str]:
+    """Reconstruct the desktop session env of the ``pkexec`` caller.
+
+    ``pkexec`` drops the caller's environment, so a Control Center reload runs
+    as root with no ``HYPRLAND_INSTANCE_SIGNATURE`` / ``NIRI_SOCKET``.  When
+    ``PKEXEC_UID`` is set we probe ``/run/user/<uid>/`` for the newest hypr
+    socket directory and the newest niri socket and return the variables to
+    inject (plus ``XDG_RUNTIME_DIR``); empty when nothing looks like a live
+    session.
+    """
+
+    source = os.environ if environ is None else environ
+    runtime_base = RUNTIME_USER_BASE if base is None else Path(base)
+    raw_uid = (source.get("PKEXEC_UID") or "").strip()
+    if not raw_uid.isdigit():
+        return {}
+    runtime = runtime_base / raw_uid
+    try:
+        if not runtime.is_dir():
+            return {}
+    except OSError:
+        return {}
+
+    injected: dict[str, str] = {"XDG_RUNTIME_DIR": str(runtime)}
+    hypr_root = runtime / "hypr"
+    try:
+        instances = [item for item in hypr_root.iterdir() if item.is_dir()]
+    except OSError:
+        instances = []
+    if instances:
+        try:
+            newest = max(instances, key=lambda item: item.stat().st_mtime)
+        except OSError:
+            newest = sorted(instances)[-1]
+        injected[HYPRLAND_SIGNATURE_ENV] = newest.name
+
+    sockets = sorted(runtime.glob("niri.wayland-*.sock"))
+    if sockets:
+        try:
+            injected[NIRI_SOCKET_ENV] = str(max(sockets, key=lambda item: item.stat().st_mtime))
+        except OSError:
+            injected[NIRI_SOCKET_ENV] = str(sockets[-1])
+
+    return injected
+
+
 def reload_desktop(
     runner: CommandRunner, env: Mapping[str, str] | None = None
 ) -> list[str]:
@@ -750,12 +911,27 @@ def reload_desktop(
     Hyprland (``HYPRLAND_INSTANCE_SIGNATURE``), Niri (``NIRI_SOCKET``) and
     KDE/GNOME (``XDG_CURRENT_DESKTOP`` / ``KDE_FULL_SESSION``) are each probed
     independently.  Outside any known session this is a clean no-op so
-    headless runs and installs never fail.
+    headless runs and installs never fail.  When called as root through
+    ``pkexec`` with no session variables, the invoking user's
+    ``/run/user/<uid>`` sockets are probed so Control Center reloads work.
     """
 
     environ: Mapping[str, str] = os.environ if env is None else env
     command_env = None if env is None else dict(env)
     reloaded: list[str] = []
+
+    if (
+        command_env is None
+        and not environ.get(HYPRLAND_SIGNATURE_ENV)
+        and not environ.get(NIRI_SOCKET_ENV)
+        and os.environ.get("PKEXEC_UID")
+        and os.geteuid() == 0
+    ):
+        injected = _pkexec_session_env()
+        if injected:
+            command_env = dict(os.environ)
+            command_env.update(injected)
+            environ = command_env
 
     if environ.get(HYPRLAND_SIGNATURE_ENV):
         runner.run(["hyprctl", "reload"], check=False, env=command_env)

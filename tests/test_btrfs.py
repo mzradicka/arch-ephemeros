@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import stat
 import tempfile
@@ -23,6 +24,7 @@ from ephemeros.btrfs import (
     create_snapshot,
     default_persist_bindings,
     delete_subvolume_recursive,
+    ensure_persist_shared_permissions,
     generate_systemd_mount_units,
     get_status,
     list_subvolumes,
@@ -646,6 +648,122 @@ class PreparePersistTests(unittest.TestCase):
         self.assertIn(Path("/home/arch/.config/gh"), chown_paths)
         self.assertIn(Path("/home/arch/.config"), chown_paths)
         self.assertNotIn(Path("/home/arch"), chown_paths)
+
+    def test_prepare_invokes_shared_permissions_as_root(self) -> None:
+        from unittest import mock
+
+        with (
+            mock.patch("os.geteuid", return_value=0),
+            mock.patch("ephemeros.btrfs.ensure_persist_shared_permissions") as ensure,
+        ):
+            prepare_persist_dirs(self.persist, [], runner=None)
+
+        ensure.assert_called_once_with(self.persist)
+
+    def test_prepare_skips_shared_permissions_for_users(self) -> None:
+        from unittest import mock
+
+        with (
+            mock.patch("os.geteuid", return_value=1000),
+            mock.patch("ephemeros.btrfs.ensure_persist_shared_permissions") as ensure,
+        ):
+            prepare_persist_dirs(self.persist, [], runner=None)
+
+        ensure.assert_not_called()
+
+    def test_prepare_swallows_permission_errors_from_helper(self) -> None:
+        from unittest import mock
+
+        with (
+            mock.patch("os.geteuid", return_value=0),
+            mock.patch(
+                "ephemeros.btrfs.ensure_persist_shared_permissions",
+                side_effect=PermissionError("read-only mock dir"),
+            ),
+        ):
+            created = prepare_persist_dirs(self.persist, [], runner=None)
+
+        self.assertEqual(created, [])
+
+
+class EnsurePersistSharedPermissionsTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.persist = Path(self._tmp.name) / "persist"
+        (self.persist / "state" / "dots").mkdir(parents=True)
+        blueprint = self.persist / "blueprint" / "presets" / "work"
+        blueprint.mkdir(parents=True)
+        (blueprint / "preset.yaml").write_text("name: work\n", encoding="utf-8")
+        self.script = blueprint / "sync.sh"
+        self.script.write_text("#!/bin/sh\n", encoding="utf-8")
+        os.chmod(self.script, 0o700)
+        self.plain = self.persist / "state" / "dots" / "notes.txt"
+        self.plain.write_text("hi\n", encoding="utf-8")
+        self.account = self.persist / ".state" / "account.yaml"
+        self.account.parent.mkdir(parents=True)
+        self.account.write_text("secret: yes\n", encoding="utf-8")
+        os.chmod(self.account, 0o600)
+
+    def _call(self, gr_gid: int | None = 998):
+        from unittest import mock
+
+        chowned: list[tuple[str, int, int]] = []
+
+        def fake_getgrnam(name: str) -> mock.Mock:
+            if gr_gid is None:
+                raise KeyError(name)
+            return mock.Mock(gr_gid=gr_gid)
+
+        with (
+            mock.patch("ephemeros.btrfs.grp.getgrnam", side_effect=fake_getgrnam),
+            mock.patch(
+                "os.lchown", side_effect=lambda p, u, g: chowned.append((str(p), u, g))
+            ),
+        ):
+            adjusted = ensure_persist_shared_permissions(self.persist)
+        return adjusted, chowned
+
+    def test_shared_directories_get_setgid_wheel(self) -> None:
+        _adjusted, chowned = self._call()
+
+        for directory in (
+            self.persist / "state",
+            self.persist / "state" / "dots",
+            self.persist / "blueprint",
+            self.persist / "blueprint" / "presets",
+            self.persist / "blueprint" / "presets" / "work",
+        ):
+            self.assertEqual(
+                stat.S_IMODE(directory.stat().st_mode), 0o2775, f"{directory} not 0o2775"
+            )
+            self.assertIn((str(directory), -1, 998), chowned)
+
+    def test_files_get_group_rwX(self) -> None:
+        self._call(gr_gid=998)
+
+        script_mode = stat.S_IMODE(self.script.stat().st_mode)
+        self.assertTrue(script_mode & stat.S_IRGRP)
+        self.assertTrue(script_mode & stat.S_IWGRP)
+        self.assertTrue(script_mode & stat.S_IXGRP)  # already owner-executable
+        plain_mode = stat.S_IMODE(self.plain.stat().st_mode)
+        self.assertTrue(plain_mode & stat.S_IRGRP)
+        self.assertTrue(plain_mode & stat.S_IWGRP)
+        self.assertFalse(plain_mode & stat.S_IXGRP)
+
+    def test_account_yaml_stays_private(self) -> None:
+        self._call(gr_gid=998)
+
+        self.assertEqual(stat.S_IMODE(self.account.stat().st_mode), 0o600)
+
+    def test_missing_wheel_group_is_ignored(self) -> None:
+        adjusted, chowned = self._call(gr_gid=None)
+
+        self.assertTrue(adjusted)
+        self.assertEqual(chowned, [])  # no group known -> lchown never attempted
+        self.assertEqual(
+            stat.S_IMODE((self.persist / "state").stat().st_mode), 0o2775
+        )
 
 
 # --------------------------------------------------------------------------

@@ -14,6 +14,7 @@ never leave a truncated config behind.
 from __future__ import annotations
 
 import os
+import pwd
 import re
 import tempfile
 from dataclasses import dataclass, field
@@ -28,10 +29,13 @@ __all__ = [
     "PRESET_NAME_RE",
     "DEFAULT_PERSIST_MOUNT",
     "DEFAULT_BLUEPRINT_DIR",
+    "DEFAULT_ETC_BLUEPRINT_DIR",
     "DEFAULT_LOCAL_ACCOUNT_PATH",
     "FALLBACK_LOCAL_ACCOUNT_PATH",
     "BOOTLOADERS",
     "GRUB_THEME_MODES",
+    "THEME_PALETTE_IDS",
+    "DEFAULT_THEME_PALETTE",
     "TUTORIAL_DISABLED_STATE",
     "ConfigValidationError",
     "CredentialLeakError",
@@ -55,6 +59,9 @@ __all__ = [
     "load_projects_config",
     "save_projects_config",
     "resolve_account_path",
+    "resolve_blueprint_dir",
+    "resolve_invoking_user",
+    "resolve_dots_state_dir",
     "load_account_config",
     "save_account_config",
 ]
@@ -63,11 +70,19 @@ PRESET_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")
 
 DEFAULT_PERSIST_MOUNT = Path("/persist")
 DEFAULT_BLUEPRINT_DIR = Path("/persist/blueprint")
+DEFAULT_ETC_BLUEPRINT_DIR = Path("/etc/ephemeros/blueprint")
 DEFAULT_LOCAL_ACCOUNT_PATH = Path("/persist/.state/account.yaml")
 FALLBACK_LOCAL_ACCOUNT_PATH = Path("~/.config/ephemeros/local/account.yaml")
 
 BOOTLOADERS = ("systemd-boot", "limine", "grub")
 GRUB_THEME_MODES = ("preset-sync", "unified")
+THEME_PALETTE_IDS: tuple[str, ...] = (
+    "editorial-light",
+    "nordic-frost",
+    "terracotta-warm",
+    "midnight-indigo",
+)
+DEFAULT_THEME_PALETTE = "nordic-frost"
 TUTORIAL_DISABLED_STATE = "tutorial_disabled"
 AUTH_MODES = ("gh-cli", "ssh")
 
@@ -360,6 +375,7 @@ class BaseConfig:
     bootloader: Literal["systemd-boot", "limine", "grub"] = "systemd-boot"
     grub_theme_mode: Literal["preset-sync", "unified"] = "preset-sync"
     sddm_theme: str = "astronaut"
+    theme_palette: str = DEFAULT_THEME_PALETTE
     auto_reset: bool = False
     packages: PackageSet = field(default_factory=PackageSet)
     protected_packages: list[str] = field(default_factory=list)
@@ -374,6 +390,7 @@ class BaseConfig:
             "bootloader": self.bootloader,
             "grub_theme_mode": self.grub_theme_mode,
             "sddm_theme": self.sddm_theme,
+            "theme_palette": self.theme_palette,
             "auto_reset": self.auto_reset,
             "packages": self.packages.to_dict(),
             "protected_packages": list(self.protected_packages),
@@ -395,6 +412,11 @@ class BaseConfig:
                 f"invalid grub_theme_mode {grub_theme_mode!r}, "
                 f"expected one of {GRUB_THEME_MODES}"
             )
+        theme_palette = _string(source, "theme_palette", DEFAULT_THEME_PALETTE)
+        if theme_palette not in THEME_PALETTE_IDS:
+            raise ConfigValidationError(
+                f"invalid theme_palette {theme_palette!r}, expected one of {THEME_PALETTE_IDS}"
+            )
         packages_raw = source.get("packages") or {}
         return cls(
             version=_version(source),
@@ -403,6 +425,7 @@ class BaseConfig:
             bootloader=bootloader,  # type: ignore[arg-type]
             grub_theme_mode=grub_theme_mode,  # type: ignore[arg-type]
             sddm_theme=_string(source, "sddm_theme", "astronaut") or "astronaut",
+            theme_palette=theme_palette,
             auto_reset=_boolean(source, "auto_reset", False),
             packages=PackageSet.from_dict(packages_raw),
             protected_packages=_string_list(
@@ -644,6 +667,131 @@ def resolve_account_path(persist_dir: Path = DEFAULT_PERSIST_MOUNT) -> Path:
     if usable:
         return state_dir / "account.yaml"
     return FALLBACK_LOCAL_ACCOUNT_PATH.expanduser()
+
+
+def resolve_blueprint_dir(
+    explicit: Path | None = None, persist_dir: Path = DEFAULT_PERSIST_MOUNT
+) -> Path:
+    """Locate the blueprint directory holding ``base.yaml`` / ``presets/``.
+
+    An explicit flag always wins; otherwise prefer ``<persist>/blueprint``,
+    fall back to the packaged ``/etc/ephemeros/blueprint`` and finally to the
+    persist location so first-run writers still have a sensible target.
+    """
+
+    if explicit is not None:
+        return Path(explicit)
+    persist = Path(persist_dir)
+    candidate = persist / "blueprint"
+    if (candidate / "base.yaml").is_file() or candidate.is_dir():
+        return candidate
+    if (DEFAULT_ETC_BLUEPRINT_DIR / "base.yaml").is_file() or DEFAULT_ETC_BLUEPRINT_DIR.is_dir():
+        return DEFAULT_ETC_BLUEPRINT_DIR
+    return candidate
+
+
+def _owner_for_home(home: Path) -> tuple[str | None, tuple[int, int] | None]:
+    """Best-effort non-owner-account ``pwd`` match for *home* (root calls only)."""
+
+    target = str(home)
+    try:
+        for pw in pwd.getpwall():
+            if pw.pw_uid != 0 and pw.pw_dir == target:
+                return pw.pw_name, (pw.pw_uid, pw.pw_gid)
+    except (KeyError, OSError, UnicodeError):
+        pass
+    try:
+        pw = pwd.getpwnam(Path(target).name)
+    except (KeyError, OSError, ValueError, UnicodeError):
+        return None, None
+    if pw.pw_uid != 0 and pw.pw_dir == target:
+        return pw.pw_name, (pw.pw_uid, pw.pw_gid)
+    return None, None
+
+
+def resolve_invoking_user(
+    explicit_home: Path | None = None,
+    *,
+    base_username: str | None = None,
+) -> tuple[Path, str | None, tuple[int, int] | None]:
+    """Resolve ``(home_dir, username, owner_ids)`` for the invoking user.
+
+    Under ``pkexec`` / ``sudo`` the effective user is root, but dotfiles must
+    be linked into (and stay owned by) the desktop user's home; unprivileged
+    invocations simply report the current user.
+    """
+
+    if explicit_home is not None:
+        home = Path(explicit_home).expanduser()
+        if os.geteuid() != 0:
+            return home, os.environ.get("USER"), None
+        username, owner_ids = _owner_for_home(home)
+        return home, username or os.environ.get("USER"), owner_ids
+
+    if os.geteuid() != 0:
+        return Path.home(), os.environ.get("USER"), None
+
+    for key in ("PKEXEC_UID", "SUDO_UID"):
+        raw = (os.environ.get(key) or "").strip()
+        if not raw.isdigit():
+            continue
+        uid = int(raw)
+        if uid == 0:
+            continue
+        try:
+            pw = pwd.getpwuid(uid)
+        except KeyError:
+            continue
+        if pw.pw_uid == 0:
+            continue
+        return Path(pw.pw_dir), pw.pw_name, (pw.pw_uid, pw.pw_gid)
+
+    sudo_user = (os.environ.get("SUDO_USER") or "").strip()
+    if sudo_user and sudo_user != "root":
+        try:
+            pw = pwd.getpwnam(sudo_user)
+        except KeyError:
+            pw = None
+        if pw is not None and pw.pw_uid != 0:
+            return Path(pw.pw_dir), pw.pw_name, (pw.pw_uid, pw.pw_gid)
+
+    if base_username and base_username != "root":
+        try:
+            pw = pwd.getpwnam(base_username)
+        except KeyError:
+            pw = None
+        if pw is not None and pw.pw_uid != 0 and Path(pw.pw_dir).is_dir():
+            return Path(pw.pw_dir), pw.pw_name, (pw.pw_uid, pw.pw_gid)
+
+    return Path.home(), os.environ.get("USER"), None
+
+
+def resolve_dots_state_dir(
+    home_dir: Path,
+    persist_dir: Path = DEFAULT_PERSIST_MOUNT,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> Path:
+    """Where ``active-dots.json`` lives: persist first, then XDG state."""
+
+    env_map = dict(os.environ if env is None else env)
+    persist = Path(persist_dir)
+    persist_dots = persist / "state" / "dots"
+    probe = persist_dots if persist_dots.exists() else persist / "state"
+    try:
+        writable = os.access(str(probe), os.W_OK | os.X_OK) or (
+            os.geteuid() == 0 and (persist / "state").is_dir()
+        )
+    except OSError:  # pragma: no cover - defensive
+        writable = False
+    if writable:
+        return persist_dots
+
+    if os.geteuid() != 0:
+        xdg_state = env_map.get("XDG_STATE_HOME") or ""
+        if xdg_state and Path(xdg_state).is_absolute():
+            return Path(xdg_state) / "ephemeros"
+    return Path(home_dir) / ".local" / "state" / "ephemeros"
 
 
 def load_account_config(path: Path | None = None) -> AccountConfig | None:

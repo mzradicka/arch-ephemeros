@@ -136,6 +136,51 @@ class InstalledPackagesTests(unittest.TestCase):
         with self.assertRaises(CommandError):
             get_installed_pacman(runner)
 
+    def test_get_installed_pacman_accepts_empty_foreign_output(self) -> None:
+        runner = ScriptedRunner(
+            {
+                "pacman -Qqe": (0, "base\nlinux\n", ""),
+                "pacman -Qqm": (1, "", ""),
+            }
+        )
+        native, aur = get_installed_pacman(runner)
+        self.assertEqual(native, {"base", "linux"})
+        self.assertEqual(aur, set())
+        self.assertEqual(runner.history, [("pacman", "-Qqe"), ("pacman", "-Qqm")])
+
+    def test_get_installed_pacman_whitespace_only_foreign_failure_is_empty(self) -> None:
+        runner = ScriptedRunner(
+            {
+                "pacman -Qqe": (0, "base\n", ""),
+                "pacman -Qqm": (1, "  \n", "\n"),
+            }
+        )
+        native, aur = get_installed_pacman(runner)
+        self.assertEqual(native, {"base"})
+        self.assertEqual(aur, set())
+
+    def test_get_installed_pacman_foreign_error_output_raises(self) -> None:
+        runner = ScriptedRunner(
+            {
+                "pacman -Qqe": (0, "base\n", ""),
+                "pacman -Qqm": (1, "", "error: unable to open database file"),
+            }
+        )
+        with self.assertRaises(CommandError) as ctx:
+            get_installed_pacman(runner)
+        self.assertEqual(ctx.exception.code, "COMMAND_FAILED")
+        self.assertIn("-Qqm", " ".join(ctx.exception.result.argv))
+
+    def test_get_installed_pacman_foreign_unexpected_code_raises(self) -> None:
+        runner = ScriptedRunner(
+            {
+                "pacman -Qqe": (0, "base\n", ""),
+                "pacman -Qqm": (2, "", "signal"),
+            }
+        )
+        with self.assertRaises(CommandError):
+            get_installed_pacman(runner)
+
     def test_get_installed_flatpak_lists_apps(self) -> None:
         runner = ScriptedRunner(
             {

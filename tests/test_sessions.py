@@ -359,6 +359,85 @@ class SwitchSessionTests(SessionTestCase):
         self.assertEqual(result.dots_linked, [])
 
 
+    def test_owner_ids_are_forwarded_to_apply_dots(self) -> None:
+        with mock.patch.object(sessions, "apply_dots") as fake_apply:
+            fake_apply.return_value.linked = [self.home / ".config/niri/config.kdl"]
+            fake_apply.return_value.reloaded_components = []
+            result = self.switch("niri", preset="aurorae", owner_ids=(1000, 1000))
+
+        self.assertEqual(
+            fake_apply.call_args.kwargs["owner_ids"],
+            (1000, 1000),
+        )
+        self.assertEqual(result.dots_linked, [self.home / ".config/niri/config.kdl"])
+        self.assertEqual(result.preset, "aurorae")
+
+
+WORK_INTEGRATED_YAML = """name: work
+default_session: hyprland
+shell_variants:
+  code:
+    session: hyprland
+    dot_packages: [code]
+  focus-niri:
+    session: niri
+    dot_packages: [niri]
+"""
+
+
+class IntegratedPresetResolutionTests(SessionTestCase):
+    """``preset="focus-niri"`` keeps working after being folded into ``work``."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.make_preset(
+            "work",
+            WORK_INTEGRATED_YAML,
+            {
+                "code/.gitconfig": "[user]\n",
+                "niri/.config/niri/config.kdl": "input {}\n",
+            },
+        )
+
+    def test_alias_resolves_to_host_preset_and_variant(self) -> None:
+        result = self.switch("niri", preset="focus-niri")
+
+        self.assertEqual(result.preset, "work")
+        self.assertEqual(result.variant, "focus-niri")
+        self.assertEqual(result.dots_linked, [self.home / ".config/niri/config.kdl"])
+        state = self.read_dots_state()
+        self.assertEqual(state["active_preset"], "work")
+        self.assertEqual(state["active_variant"], "focus-niri")
+
+    def test_alias_honours_explicit_variant(self) -> None:
+        result = self.switch("niri", preset="focus-niri", variant="code")
+
+        self.assertEqual(result.preset, "work")
+        self.assertEqual(result.variant, "code")
+        self.assertEqual(result.dots_linked, [self.home / ".gitconfig"])
+
+    def test_alias_without_host_variant_still_preset_not_found(self) -> None:
+        self.make_preset("work", "name: work\ndefault_session: hyprland\n", {})
+
+        with self.assertRaises(SessionError) as ctx:
+            self.switch("niri", preset="focus-niri")
+
+        self.assertEqual(ctx.exception.code, "PRESET_NOT_FOUND")
+
+    def test_legacy_standalone_preset_directory_still_wins(self) -> None:
+        self.make_preset(
+            "focus-niri",
+            "name: focus-niri\ndefault_session: niri\nshell_variants:\n"
+            "  niri:\n    session: niri\n    dot_packages: [niri]\n",
+            {"niri/.config/niri/config.kdl": "legacy {}\n"},
+        )
+
+        result = self.switch("niri", preset="focus-niri")
+
+        self.assertEqual(result.preset, "focus-niri")
+        self.assertEqual(result.variant, "niri")
+
+
 class SessionDataclassContractTests(unittest.TestCase):
     def test_module_constants(self) -> None:
         self.assertEqual(DEFAULT_WAYLAND_SESSIONS_DIR, Path("/usr/share/wayland-sessions"))

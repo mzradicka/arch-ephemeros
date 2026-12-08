@@ -15,6 +15,7 @@ from ephemeros.dotfiles import (
     ACTIVE_DOTS_FILENAME,
     DESKTOP_DAEMONS,
     HYPRLAND_SIGNATURE_ENV,
+    NIRI_SOCKET_ENV,
     DotfileApplyResult,
     DotfileConflict,
     DotfileConflictError,
@@ -34,6 +35,7 @@ class FakeRunner:
     def __init__(self, *, running: Sequence[str] = ()) -> None:
         self.running = set(running)
         self.history: list[tuple[str, ...]] = []
+        self.envs: list[Mapping[str, str] | None] = []
 
     def run(
         self,
@@ -46,6 +48,7 @@ class FakeRunner:
     ) -> CommandResult:
         command = tuple(str(part) for part in argv)
         self.history.append(command)
+        self.envs.append(env)
         if command[:2] == ("pgrep", "-x"):
             return CommandResult(command, 0 if command[2] in self.running else 1, "", "")
         return CommandResult(command, 0, "", "")
@@ -865,6 +868,268 @@ class ErrorContractTests(DotfileTestCase):
         self.assertEqual(DotfileConflictError("no conflicts").conflicts, [])
         with self.assertRaises(DotfileConflictError):
             raise error
+
+
+class OwnerHandoffTests(DotfileTestCase):
+    """pkexec applies: every created path must belong to the invoking user."""
+
+    def test_apply_lchowns_links_parents_backups_and_journal(self) -> None:
+        preset = self.make_preset(
+            "work",
+            {
+                "hypr/.config/hypr/hyprland.conf": "bind\n",
+                "git/.gitconfig": "[user]\n",
+            },
+        )
+        write_file(self.home / ".gitconfig", "mine\n")
+        owned: list[tuple[str, int, int]] = []
+        with (
+            mock.patch("os.geteuid", return_value=0),
+            mock.patch("os.lchown", side_effect=lambda p, u, g: owned.append((str(p), u, g))),
+        ):
+            result = self.apply(preset, owner_ids=(1000, 1000))
+
+        owned_paths = {path for path, _uid, _gid in owned}
+        self.assertIn(str(self.home / ".config"), owned_paths)
+        self.assertIn(str(self.home / ".config/hypr"), owned_paths)
+        self.assertIn(str(self.home / ".config/hypr/hyprland.conf"), owned_paths)
+        self.assertIn(str(self.home / ".gitconfig"), owned_paths)
+        self.assertIn(str(result.backed_up[0][1]), owned_paths)
+        self.assertIn(str(self.state / "backups" / "work"), owned_paths)
+        self.assertIn(str(self.state / ACTIVE_DOTS_FILENAME), owned_paths)
+        self.assertTrue(all(uid == 1000 and gid == 1000 for _p, uid, gid in owned))
+
+    def test_owner_ids_ignored_when_not_root(self) -> None:
+        preset = self.make_preset("work", {"git/.gitconfig": "[user]\n"})
+
+        with mock.patch("os.lchown") as lchown:
+            self.apply(preset, owner_ids=(1000, 1000))
+
+        lchown.assert_not_called()
+
+    def test_reset_hands_restored_files_and_journal_back(self) -> None:
+        preset = self.make_preset("work", {"git/.gitconfig": "[user]\nname = mine\n"})
+        original = write_file(self.home / ".gitconfig", "mine\n")
+        self.apply(preset)
+        owned: list[tuple[str, int, int]] = []
+        with (
+            mock.patch("os.geteuid", return_value=0),
+            mock.patch("os.lchown", side_effect=lambda p, u, g: owned.append((str(p), u, g))),
+        ):
+            reset_dots(self.home, self.state, reload_hyprland=False, owner_ids=(1000, 1000))
+
+        owned_paths = {path for path, _uid, _gid in owned}
+        self.assertIn(str(original), owned_paths)
+        self.assertIn(str(self.state / ACTIVE_DOTS_FILENAME), owned_paths)
+
+
+class AncestorSymlinkTests(DotfileTestCase):
+    """~/.config/hypr being a symlink must never be written through."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.preset = self.make_preset(
+            "work", {"hypr/.config/hypr/hyprland.conf": "bind SUPER,RETURN\n"}
+        )
+        self.outside = self.base / "elsewhere" / "hypr-real"
+        self.outside.mkdir(parents=True)
+        self.decoy = self.outside / "hyprland.conf"
+        self.decoy.write_text("decoy\n", encoding="utf-8")
+        self.ancestor = self.home / ".config/hypr"
+        self.ancestor.parent.mkdir(parents=True, exist_ok=True)
+        self.ancestor.symlink_to(self.outside)
+
+    def test_foreign_symlink_ancestor_is_backed_up_and_replaced(self) -> None:
+        result = self.apply(self.preset)
+
+        self.assertTrue(self.ancestor.is_dir())
+        self.assertFalse(self.ancestor.is_symlink())
+        link = self.home / ".config/hypr/hyprland.conf"
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(
+            os.readlink(str(link)),
+            str(self.preset / "dots/hypr/.config/hypr/hyprland.conf"),
+        )
+        self.assertEqual(self.decoy.read_text(encoding="utf-8"), "decoy\n")
+        self.assertIn(str(self.ancestor), [str(dst) for dst, _backup in result.backed_up])
+        self.assertIn(str(self.ancestor), self.read_state()["backups"])
+
+    def test_overwrite_policy_drops_the_foreign_symlink(self) -> None:
+        result = self.apply(self.preset, conflict_policy="overwrite")
+
+        self.assertTrue(self.ancestor.is_dir())
+        self.assertFalse(self.ancestor.is_symlink())
+        self.assertEqual(result.backed_up, [])
+        self.assertTrue(self.outside.is_dir())  # only the symlink is removed
+
+    def test_fail_policy_aborts_on_the_ancestor(self) -> None:
+        with self.assertRaises(DotfileConflictError) as ctx:
+            self.apply(self.preset, conflict_policy="fail")
+
+        self.assertEqual(
+            ctx.exception.conflicts, [DotfileConflict(self.ancestor, "foreign_symlink")]
+        )
+        self.assertTrue(self.ancestor.is_symlink())
+        self.assertFalse((self.state / ACTIVE_DOTS_FILENAME).exists())
+
+    def test_managed_ancestor_symlink_is_replaced_per_policy(self) -> None:
+        write_file(
+            self.state / ACTIVE_DOTS_FILENAME,
+            json.dumps(
+                {
+                    "version": 1,
+                    "active_preset": "old",
+                    "active_variant": "",
+                    "links": {str(self.ancestor): str(self.outside)},
+                    "backups": {},
+                }
+            ),
+        )
+
+        self.apply(self.preset)
+
+        self.assertTrue(self.ancestor.is_dir())
+        self.assertNotIn(str(self.ancestor), self.read_state()["links"])
+
+
+class EmptyDotPackagesVariantTests(DotfileTestCase):
+    EMPTY_YAML = """name: work
+default_session: niri
+shell_variants:
+  focus-niri:
+    session: niri
+    dot_packages: [niri]
+  zsh:
+    session: hyprland
+    dot_packages: [zsh]
+"""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.preset = self.presets / "work"
+        write_file(self.preset / "dots/niri/.config/niri/config.kdl", "log {}\n")
+        write_file(self.preset / "dots/zsh/.zshrc", "starship init zsh\n")
+
+    def test_default_session_variant_is_applied(self) -> None:
+        write_file(self.preset / "preset.yaml", self.EMPTY_YAML)
+
+        result = self.apply(self.preset)
+
+        self.assertEqual(result.linked, [self.home / ".config/niri/config.kdl"])
+        self.assertEqual(result.variant, "focus-niri")
+        self.assertFalse((self.home / ".zshrc").exists())
+        self.assertEqual(self.read_state()["active_variant"], "focus-niri")
+
+    def test_first_sorted_variant_wins_without_default_session(self) -> None:
+        write_file(
+            self.preset / "preset.yaml",
+            self.EMPTY_YAML.replace("default_session: niri\n", ""),
+        )
+
+        result = self.apply(self.preset)
+
+        self.assertEqual(result.variant, "focus-niri")
+        self.assertEqual(result.linked, [self.home / ".config/niri/config.kdl"])
+
+    def test_no_variants_and_no_dot_packages_links_everything(self) -> None:
+        write_file(self.preset / "preset.yaml", "name: work\n")
+
+        result = self.apply(self.preset)
+
+        self.assertEqual(
+            set(result.linked),
+            {self.home / ".config/niri/config.kdl", self.home / ".zshrc"},
+        )
+        self.assertEqual(result.variant, "")
+
+
+class PkexecReloadTests(DotfileTestCase):
+    def test_hyprland_signature_is_probed_from_runtime_dir(self) -> None:
+        base = self.base / "run-user"
+        stale = base / "1000" / "hypr" / "999-old"
+        fresh = base / "1000" / "hypr" / "12345-abcdef"
+        stale.mkdir(parents=True)
+        fresh.mkdir(parents=True)
+        os.utime(stale, (1_000, 1_000))
+        os.utime(fresh, (2_000, 2_000))
+        runner = FakeRunner(running=["waybar"])
+
+        with (
+            mock.patch("os.geteuid", return_value=0),
+            mock.patch.dict(os.environ, {"PKEXEC_UID": "1000"}, clear=True),
+            mock.patch.object(dotfiles, "RUNTIME_USER_BASE", base),
+        ):
+            reloaded = reload_desktop(runner)
+
+        self.assertIn("hyprland", reloaded)
+        self.assertEqual(runner.commands_named("hyprctl"), [("hyprctl", "reload")])
+        env = runner.envs[0]
+        self.assertIsNotNone(env)
+        assert env is not None
+        self.assertEqual(env[HYPRLAND_SIGNATURE_ENV], "12345-abcdef")
+        self.assertEqual(env["XDG_RUNTIME_DIR"], str(base / "1000"))
+
+    def test_niri_socket_is_probed_from_runtime_dir(self) -> None:
+        base = self.base / "run-user"
+        runtime = base / "1000"
+        runtime.mkdir(parents=True)
+        older = runtime / "niri.wayland-1.sock"
+        newer = runtime / "niri.wayland-2.sock"
+        older.write_text("")
+        newer.write_text("")
+        os.utime(older, (1_000, 1_000))
+        os.utime(newer, (2_000, 2_000))
+        runner = FakeRunner(running=[])
+
+        with (
+            mock.patch("os.geteuid", return_value=0),
+            mock.patch.dict(os.environ, {"PKEXEC_UID": "1000"}, clear=True),
+            mock.patch.object(dotfiles, "RUNTIME_USER_BASE", base),
+        ):
+            reloaded = reload_desktop(runner)
+
+        self.assertIn("niri", reloaded)
+        env = runner.envs[0]
+        self.assertIsNotNone(env)
+        assert env is not None
+        self.assertEqual(env[NIRI_SOCKET_ENV], str(newer))
+
+    def test_probe_skipped_when_signature_already_present(self) -> None:
+        base = self.base / "run-user"
+        (base / "1000" / "hypr" / "1-1").mkdir(parents=True)
+        runner = FakeRunner()
+
+        with (
+            mock.patch("os.geteuid", return_value=0),
+            mock.patch.dict(
+                os.environ,
+                {"PKEXEC_UID": "1000", HYPRLAND_SIGNATURE_ENV: "4242-keep"},
+                clear=True,
+            ),
+            mock.patch.object(dotfiles, "RUNTIME_USER_BASE", base),
+        ):
+            reloaded = reload_desktop(runner)
+
+        self.assertEqual(reloaded, ["hyprland"])
+        self.assertIsNone(runner.envs[0])
+
+    def test_probe_skipped_for_unprivileged_callers(self) -> None:
+        base = self.base / "run-user"
+        (base / "1000" / "hypr" / "1-1").mkdir(parents=True)
+        runner = FakeRunner()
+
+        with (
+            mock.patch("os.geteuid", return_value=1000),
+            mock.patch.dict(os.environ, {"PKEXEC_UID": "1000"}, clear=True),
+            mock.patch.object(dotfiles, "RUNTIME_USER_BASE", base),
+        ):
+            reloaded = reload_desktop(runner)
+
+        self.assertEqual(reloaded, [])
+        self.assertEqual(runner.history, [])
+
+    def test_helper_returns_nothing_without_runtime_dir(self) -> None:
+        self.assertEqual(dotfiles._pkexec_session_env({"PKEXEC_UID": "1000"}, self.base), {})
 
 
 if __name__ == "__main__":  # pragma: no cover
