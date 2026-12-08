@@ -23,6 +23,8 @@ SYSTEM_HOSTNAME="ephemeros"
 BOOTLOADER="grub"
 BLUEPRINT=""
 PRESET="casual"
+USER_PASSWORD=""
+SKIP_PRESET_PACKAGES=0
 AUTO_RESET=0
 UNATTENDED=0
 VM_SERIAL=0
@@ -53,6 +55,8 @@ Options:
   --blueprint <url|path>   Blueprint repo/dir providing base.yaml
                            (default: bundled blueprint-template/).
   --preset <name>          Preset to cache as a snapshot (default: casual).
+  --password <pw>          Set initial password for --user non-interactively.
+  --skip-preset-packages   Keep @live-root lean instead of installing --preset packages.
   --auto-reset             Enable auto_reset=1 in @persist/.state/auto_reset.
   --unattended             No interactive prompts (no passwd prompts).
   --vm-serial              Install serial-getty@ttyS0 autologin + ttyS0 console (for VM tests).
@@ -112,6 +116,10 @@ while [[ $# -gt 0 ]]; do
     --preset)      [[ $# -ge 2 && -n "$2" ]] || fail "--preset requires a value"
                    PRESET="$2"; shift 2 ;;
     --preset=*)    PRESET="${1#*=}"; shift ;;
+    --password)    [[ $# -ge 2 ]] || fail "--password requires a value"
+                   USER_PASSWORD="$2"; shift 2 ;;
+    --password=*)  USER_PASSWORD="${1#*=}"; shift ;;
+    --skip-preset-packages) SKIP_PRESET_PACKAGES=1; shift ;;
     --auto-reset)  AUTO_RESET=1; shift ;;
     --unattended)  UNATTENDED=1; shift ;;
     --vm-serial)   VM_SERIAL=1; shift ;;
@@ -235,14 +243,26 @@ fi
 # GRUB theme mode comes from the blueprint (grub_theme_mode:), preset-sync as
 # the v0.2.0 fallback. Read host-side so the dry-run plan prints it too.
 GRUB_THEME_MODE="preset-sync"
+SDDM_THEME="astronaut"
 if [[ -f "$BLUEPRINT_LOCAL/base.yaml" ]]; then
   theme_mode="$(awk '/^grub_theme_mode:[[:space:]]*/ {print $2; exit}' "$BLUEPRINT_LOCAL/base.yaml" 2>/dev/null || true)"
   case "$theme_mode" in
     preset-sync|unified) GRUB_THEME_MODE="$theme_mode" ;;
   esac
+  sddm_cfg="$(awk '/^sddm_theme:[[:space:]]*/ {print $2; exit}' "$BLUEPRINT_LOCAL/base.yaml" 2>/dev/null || true)"
+  case "$sddm_cfg" in
+    astronaut|qylock|silent) SDDM_THEME="$sddm_cfg" ;;
+  esac
 fi
 
-say "bootstrapping '$SYSTEM_HOSTNAME' user=$USERNAME disk=$DISK bootloader=$BOOTLOADER preset=$PRESET"
+PRESET_PACKAGES=()
+if (( ! SKIP_PRESET_PACKAGES )) && [[ -f "$BLUEPRINT_LOCAL/presets/$PRESET/preset.yaml" ]]; then
+  while IFS= read -r pkg; do
+    [[ -n "$pkg" ]] && PRESET_PACKAGES+=("$pkg")
+  done < <(collect_packages "$BLUEPRINT_LOCAL/presets/$PRESET/preset.yaml")
+fi
+
+say "bootstrapping '$SYSTEM_HOSTNAME' user=$USERNAME disk=$DISK bootloader=$BOOTLOADER preset=$PRESET sddm_theme=$SDDM_THEME"
 say "packages: ${PACKAGES[*]}"
 if (( DRY_RUN )); then
   say "dry-run: validating flags and printing the plan only"
@@ -297,7 +317,14 @@ chrun /usr/bin/sh -c "sed -i 's/#en_US.UTF-8 UTF-8/en_US.UTF-8 UTF-8/' /etc/loca
 chrun /usr/bin/sh -c "ln -sf /usr/share/zoneinfo/UTC /etc/localtime"
 say "creating user $USERNAME (wheel)"
 chrun useradd -m -G wheel -s /usr/bin/bash "$USERNAME"
-if (( ! DRY_RUN && ! UNATTENDED )); then
+if [[ -n "$USER_PASSWORD" ]]; then
+  say "setting password for $USERNAME via --password"
+  if (( DRY_RUN )); then
+    printf 'bootstrap: [dry-run] chpasswd (%s)\n' "$USERNAME"
+  else
+    printf '%s:%s\n' "$USERNAME" "$USER_PASSWORD" | arch-chroot "$TARGET" chpasswd
+  fi
+elif (( ! DRY_RUN && ! UNATTENDED )); then
   say "setting passwords interactively (nothing is stored by this script)"
   chrun passwd "$USERNAME"
   chrun passwd root
@@ -377,6 +404,13 @@ FSTAB"
 
 chrun /usr/local/bin/ephemeros-ctl persist sync --root-uuid "$ROOT_UUID"
 chrun /usr/local/bin/ephemeros-ctl bootloader sync --type "$BOOTLOADER" --root-uuid "$ROOT_UUID"
+say "installing SDDM theme '$SDDM_THEME' into @golden-root"
+if (( DRY_RUN )); then
+  chrun /usr/local/bin/ephemeros-ctl sddm install "$SDDM_THEME" --activate
+else
+  chrun /usr/local/bin/ephemeros-ctl sddm install "$SDDM_THEME" --activate ||
+    chrun /usr/local/bin/ephemeros-ctl sddm install "$SDDM_THEME" --activate --offline
+fi
 if (( VM_SERIAL )); then
   say "enabling ttyS0 serial console + autologin for VM testing"
   chrun /usr/bin/sh -c "mkdir -p /etc/systemd/system/serial-getty@ttyS0.service.d && printf '[Service]\nExecStart=\nExecStart=-/sbin/agetty --autologin root --keep-baud 115200,57600,38400,9600 %%I linux\n' > /etc/systemd/system/serial-getty@ttyS0.service.d/autologin.conf"
@@ -426,6 +460,40 @@ if (( ! DRY_RUN )); then
 fi
 run umount "$TOP_AUX"
 run rmdir "$TOP_AUX"
+if (( ! SKIP_PRESET_PACKAGES )); then
+  say "switching mount to @live-root / @live-home and provisioning preset '$PRESET' (keeping @golden-root lean)"
+  run umount "$TARGET/boot"
+  run umount "$TARGET/persist"
+  run umount "$TARGET/home"
+  run umount "$TARGET"
+  run mount -o subvol=@live-root,compress=zstd:8,noatime "$ROOT_PART" "$TARGET"
+  run mount "$ESP_PART" "$TARGET/boot"
+  run mount -o subvol=@live-home,compress=zstd:8,noatime "$ROOT_PART" "$TARGET/home"
+  run mount -o subvol=@persist,compress=zstd:8,noatime "$ROOT_PART" "$TARGET/persist"
+  if (( ${#PRESET_PACKAGES[@]} > 0 )); then
+    chrun pacman -S --needed --noconfirm "${PRESET_PACKAGES[@]}"
+  fi
+  if (( DRY_RUN )); then
+    chrun /usr/local/bin/ephemeros-ctl --home-dir "/home/$USERNAME" dots apply --preset "$PRESET" --no-reload
+    chrun chown -R "$USERNAME:$USERNAME" "/home/$USERNAME"
+    echo "bootstrap: [dry-run] refresh @presets/$PRESET-root and @presets/$PRESET-home from @live-*"
+  else
+    chrun /usr/local/bin/ephemeros-ctl --home-dir "/home/$USERNAME" dots apply --preset "$PRESET" --no-reload || true
+    chrun /usr/local/bin/ephemeros-ctl persist prepare
+    chrun chown -R "$USERNAME:$USERNAME" "/home/$USERNAME"
+    printf 'preset:%s\n' "$PRESET" > "$TARGET/persist/.state/active_baseline"
+    mkdir -p "$TOP_AUX"
+    mount -o subvol=/ "$ROOT_PART" "$TOP_AUX"
+    for kind in root home; do
+      if [[ -d "$TOP_AUX/@presets/$PRESET-$kind" ]]; then
+        btrfs subvolume delete "$TOP_AUX/@presets/$PRESET-$kind"
+      fi
+      btrfs subvolume snapshot "$TOP_AUX/@live-$kind" "$TOP_AUX/@presets/$PRESET-$kind"
+    done
+    umount "$TOP_AUX"
+    rmdir "$TOP_AUX"
+  fi
+fi
 
 # ----------------------------------------------------------------- finish ---
 

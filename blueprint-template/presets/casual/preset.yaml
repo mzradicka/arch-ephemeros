@@ -13,6 +13,7 @@ packages:
     - swww
     - xdg-desktop-portal-hyprland
     - xdg-desktop-portal-gnome
+    - hyprpolkitagent
     - ttf-jetbrains-mono-nerd
     - noto-fonts
   aur:

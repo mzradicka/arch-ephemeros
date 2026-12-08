@@ -12,6 +12,7 @@ packages:
     - tmux
     - neovim
     - git
+    - hyprpolkitagent
     - ttf-jetbrains-mono-nerd
   aur: []
   flatpak: []

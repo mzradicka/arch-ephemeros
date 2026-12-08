@@ -767,13 +767,15 @@ def _phase_install(**ctx: object) -> None:
         _must(term, "test -x /mnt_repo/scripts/bootstrap.sh", on_fail="bootstrap.sh not shared")
         _must(term, "test -b /dev/vda", on_fail="16G virtio disk /dev/vda not present")
 
+        password = str(ctx.get("password") or "")
         bootstrap = (
             "bash /mnt_repo/scripts/bootstrap.sh "
             "--disk /dev/vda "
             f"--user {username} "
             "--bootloader grub "
             "--preset casual "
-            "--vm-serial "
+            + (f"--password {password} " if password else "")
+            + "--vm-serial "
             "--unattended"
         )
         print(f"vm-e2e[install]: running bootstrap: {bootstrap}", flush=True)
@@ -841,6 +843,10 @@ def _phase_installed_disk(**ctx: object) -> None:
                   on_fail="no ephemeros boot entries generated")
         _must(term, "test -f /etc/sddm.conf.d/10-ephemeros.conf",
               on_fail="SDDM drop-in /etc/sddm.conf.d/10-ephemeros.conf missing")
+        _must(term, "test -f /usr/share/sddm/themes/sddm-astronaut-theme/metadata.desktop",
+              on_fail="SDDM astronaut theme not installed")
+        _must(term, "test -f /usr/share/wayland-sessions/hyprland.desktop",
+              on_fail="Hyprland desktop session missing (preset packages not installed)")
         _must(term, "test -f /etc/xdg/autostart/ephemeros-tutorial.desktop",
               on_fail="tutorial autostart entry /etc/xdg/autostart/ephemeros-tutorial.desktop missing")
 
@@ -1043,7 +1049,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         description="QEMU/KVM + OVMF automated VM test harness for arch-ephemeros.",
     )
     parser.add_argument("--self-check", action="store_true", help="validate builder + parser, no VM")
-    parser.add_argument("--mode", choices=("iso", "disk", "e2e"), help="run one VM flow")
+    parser.add_argument("--mode", choices=("iso", "disk", "e2e", "install-only"), help="run one VM flow")
     parser.add_argument("--iso", type=Path, help="path to an Arch or arch-ephemeros ISO")
     parser.add_argument("--disk", type=Path, default=Path("build/vm-disk.img"), help="guest disk image")
     parser.add_argument("--repo-root", type=Path, default=None, help="repo to expose over 9p")
@@ -1051,6 +1057,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--ovmf-vars-template", type=Path, default=DEFAULT_OVMF_VARS_TEMPLATE)
     parser.add_argument("--memory", type=int, default=DEFAULT_MEMORY_MB, dest="memory_mb")
     parser.add_argument("--cpus", type=int, default=DEFAULT_CPUS)
+    parser.add_argument("--password", default="", help="optional initial user password for install-only")
     parser.add_argument("--no-kvm", action="store_true", help="force TCG emulation")
     parser.add_argument("--direct-kernel", action="store_true", dest="direct_kernel")
     parser.add_argument("--keep-artifacts", action="store_true")
@@ -1119,6 +1126,32 @@ def main(argv: Sequence[str] | None = None) -> int:
             kvm=kvm,
             direct_kernel=args.direct_kernel,
             keep_artifacts=args.keep_artifacts,
+        )
+    elif args.mode == "install-only":
+        if args.iso is None:
+            print("--mode install-only needs --iso", file=sys.stderr)
+            return 2
+        disk_path = Path(args.disk)
+        disk_path.parent.mkdir(parents=True, exist_ok=True)
+        if not disk_path.exists():
+            print(f"vm-gui[install]: creating sparse 16G disk {disk_path}", flush=True)
+            with disk_path.open("w") as handle:
+                handle.truncate(_parse_size("16G"))
+        ovmf_vars = make_ovmf_vars(args.ovmf_vars_template, disk_path.parent / "gui-ovmf-vars.fd")
+        _phase_install(
+            iso_path=args.iso,
+            disk_path=disk_path,
+            repo_root=repo_root,
+            ovmf_code=args.ovmf_code,
+            ovmf_vars=ovmf_vars,
+            memory_mb=args.memory_mb,
+            cpus=args.cpus,
+            kvm=kvm,
+            direct_kernel=args.direct_kernel,
+            username="arch",
+            password=args.password,
+            boot_timeout=300.0,
+            cmd_timeout=180.0,
         )
     else:  # e2e
         if args.iso is None:

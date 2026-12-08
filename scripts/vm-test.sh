@@ -18,7 +18,9 @@ PREFLIGHT=0
 MODE="e2e"
 ISO=""
 DISK="build/vm-disk.img"
+DISK_SET=0
 DOWNLOAD_ISO=0
+REBUILD=0
 KEEP_ARTIFACTS=0
 NO_KVM=0
 DIRECT_KERNEL=0
@@ -33,13 +35,15 @@ Options:
   --preflight          Validate the host toolchain + run the driver self-check
                        (qemu-system-x86_64, /dev/kvm, OVMF_CODE_4M.fd, btrfs,
                        mkfs.fat). Exits 0 on success, 1 on any missing tool.
-  --mode <iso|disk|e2e>
+  --mode <iso|disk|e2e|gui>
                        VM flow to run (default: e2e).
                          iso  -- boot an ISO and smoke-test the live env
                          disk -- install then boot the target disk end-to-end
                          e2e  -- full install -> boot -> mutate -> reset checks
+                         gui  -- provision (if needed) and launch graphical SDL VM
   --iso <path>         Arch or arch-ephemeros ISO to boot.
-  --disk <path>        Guest disk image (default: build/vm-disk.img).
+  --disk <path>        Guest disk image (default: build/vm-disk.img, or build/vm-gui-disk.img in gui mode).
+  --rebuild            Force recreating the disk in --mode gui.
   --download-iso       Fetch the latest archlinux-x86_64.iso into build/ when
                        --iso is not given.
   --keep-artifacts     Do not delete the OVMF vars / scratch artifacts.
@@ -80,9 +84,10 @@ while (( $# > 0 )); do
                      ISO="$2"; shift 2 ;;
     --iso=*)         ISO="${1#*=}"; shift ;;
     --disk)          [[ $# -ge 2 && -n "$2" && "$2" != -* ]] || { err "--disk requires a path"; exit 2; }
-                     DISK="$2"; shift 2 ;;
-    --disk=*)        DISK="${1#*=}"; shift ;;
+                     DISK="$2"; DISK_SET=1; shift 2 ;;
+    --disk=*)        DISK="${1#*=}"; DISK_SET=1; shift ;;
     --download-iso)  DOWNLOAD_ISO=1; shift ;;
+    --rebuild)       REBUILD=1; shift ;;
     --keep-artifacts) KEEP_ARTIFACTS=1; shift ;;
     --no-kvm)        NO_KVM=1; shift ;;
     --direct-kernel) DIRECT_KERNEL=1; shift ;;
@@ -98,9 +103,12 @@ while (( $# > 0 )); do
 done
 
 case "$MODE" in
-  iso|disk|e2e) ;;
-  *) err "invalid --mode '$MODE' (expected iso, disk or e2e)"; exit 2 ;;
+  iso|disk|e2e|gui) ;;
+  *) err "invalid --mode '$MODE' (expected iso, disk, e2e or gui)"; exit 2 ;;
 esac
+if [[ "$MODE" == "gui" && "$DISK_SET" -eq 0 ]]; then
+  DISK="build/vm-gui-disk.img"
+fi
 
 # -------------------------------------------------------------- preflight ---
 
@@ -184,6 +192,49 @@ if [[ -z "$ISO" && $DOWNLOAD_ISO -eq 1 ]]; then
       err "need curl or wget to --download-iso"; exit 1
     fi
   fi
+fi
+
+if [[ "$MODE" == "gui" ]]; then
+  if (( REBUILD )) || [[ ! -f "$DISK_ABS" ]]; then
+    rm -f "$DISK_ABS"
+    if [[ -z "$ISO" && -f "$REPO_ROOT/build/archlinux-x86_64.iso" ]]; then
+      ISO="$REPO_ROOT/build/archlinux-x86_64.iso"
+    fi
+    [[ -n "$ISO" ]] || { err "--mode gui needs an ISO to provision $DISK_ABS (pass --iso or --download-iso)"; exit 1; }
+    [[ -f "$ISO" ]] || { err "ISO not found: $ISO"; exit 1; }
+    install_args=("$DRIVER" "--mode" "install-only" "--disk" "$DISK_ABS" "--iso" "$ISO" "--repo-root" "$REPO_ROOT" "--password" "${VM_GUI_PASSWORD:-arch}")
+    (( NO_KVM )) && install_args+=("--no-kvm")
+    (( DIRECT_KERNEL )) || command -v bsdtar >/dev/null 2>&1 && install_args+=("--direct-kernel")
+    [[ -n "$MEMORY" ]] && install_args+=("--memory" "$MEMORY")
+    [[ -n "$CPUS" ]] && install_args+=("--cpus" "$CPUS")
+    echo "vm-test: provisioning interactive VM disk at $DISK_ABS..."
+    "$py" "${install_args[@]}"
+  fi
+  GUI_VARS="$(dirname -- "$DISK_ABS")/gui-ovmf-vars.fd"
+  OVMF_VARS_TMPL="${OVMF_VARS_TEMPLATE:-/usr/share/ovmf/OVMF_VARS_4M.fd}"
+  [[ -f "$GUI_VARS" ]] || cp "$OVMF_VARS_TMPL" "$GUI_VARS"
+  GUI_MEM="${MEMORY:-4096}"
+  GUI_CPUS="${CPUS:-4}"
+  GUI_DISP="${QEMU_DISPLAY:-sdl}"
+  echo "vm-test: launching interactive desktop VM (SDDM login: user 'arch' / password '${VM_GUI_PASSWORD:-arch}')"
+  qemu_args=(
+    qemu-system-x86_64 -machine q35,accel=kvm -cpu host
+    -m "$GUI_MEM" -smp "$GUI_CPUS"
+    -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE_PATH"
+    -drive "if=pflash,format=raw,file=$GUI_VARS"
+    -drive "file=$DISK_ABS,format=raw,if=virtio"
+    -device virtio-vga-gl -display "${GUI_DISP},gl=on"
+    -netdev user,id=net0 -device virtio-net-pci,netdev=net0
+  )
+  (( NO_KVM )) && qemu_args=(
+    qemu-system-x86_64 -machine q35 -m "$GUI_MEM" -smp "$GUI_CPUS"
+    -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE_PATH"
+    -drive "if=pflash,format=raw,file=$GUI_VARS"
+    -drive "file=$DISK_ABS,format=raw,if=virtio"
+    -device virtio-vga-gl -display "${GUI_DISP},gl=on"
+    -netdev user,id=net0 -device virtio-net-pci,netdev=net0
+  )
+  exec "${qemu_args[@]}"
 fi
 
 if [[ -z "$ISO" && "$MODE" != "disk" ]]; then
