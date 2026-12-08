@@ -424,6 +424,7 @@ chrun /usr/bin/sh -c "python3 -m venv --system-site-packages /opt/arch-ephemeros
 chrun /opt/arch-ephemeros/.venv/bin/pip install --no-build-isolation --no-deps /opt/arch-ephemeros
 chrun ln -sfn /opt/arch-ephemeros/.venv/bin/ephemeros-ctl /usr/local/bin/ephemeros-ctl
 chrun ln -sfn /opt/arch-ephemeros/.venv/bin/ephemeros-ui /usr/local/bin/ephemeros-ui
+chrun ln -sfn /opt/arch-ephemeros/.venv/bin/ephemeros-installer /usr/local/bin/ephemeros-installer
 chrun install -Dm644 /opt/arch-ephemeros/system/polkit/org.ephemeros.ctl.policy /usr/share/polkit-1/actions/org.ephemeros.ctl.policy
 chrun install -Dm644 /opt/arch-ephemeros/system/desktop/ephemeros-ui.desktop /usr/share/applications/ephemeros-ui.desktop
 chrun install -Dm644 /opt/arch-ephemeros/system/xdg/ephemeros-tutorial.desktop /etc/xdg/autostart/ephemeros-tutorial.desktop
@@ -438,7 +439,7 @@ chrun /usr/bin/sh -c 'for u in /opt/arch-ephemeros/system/systemd/*.service /opt
 # so ephemeros-dotsctl / ephemeros-dots-settings work immediately in @live-*
 # and @presets/casual-* on the installed machine.
 DOTS_BUNDLED=""
-for dots_cand in "$REPO_ROOT/../ephemeros-dots" "/opt/ephemeros-dots"; do
+for dots_cand in "$REPO_ROOT/../ephemeros-dots" "/mnt_dots" "/opt/ephemeros-dots"; do
   if [[ -f "$dots_cand/pyproject.toml" ]]; then DOTS_BUNDLED="$dots_cand"; break; fi
 done
 say "installing ephemeros-dots into $TARGET/opt/ephemeros-dots"
@@ -449,7 +450,8 @@ if (( DRY_RUN )) || [[ -n "$DOTS_BUNDLED" ]]; then
   run /usr/bin/sh -c "cp -a '${DOTS_BUNDLED:-/opt/ephemeros-dots}' '$TARGET/opt/ephemeros-dots' && rm -rf '$TARGET/opt/ephemeros-dots/.git'"
 else
   say "no bundled ephemeros-dots found; cloning the public repo into the target"
-  if ! run git clone --depth 1 https://github.com/mzradicka/ephemeros-dots.git "$TARGET/opt/ephemeros-dots"; then
+  if ! run git clone --depth 1 https://github.com/mzradicka/ephemeros-dots.git "$TARGET/opt/ephemeros-dots" \
+     && ! run git clone --depth 1 https://github.com/mzradicka/ephemeros-dots.git "$TARGET/opt/ephemeros-dots"; then
     say "warning: ephemeros-dots clone failed (offline?); dots tools unavailable until re-install"
   fi
 fi

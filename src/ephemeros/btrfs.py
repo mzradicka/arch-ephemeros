@@ -36,7 +36,7 @@ from .config import (
     atomic_write_text,
     validate_preset_name,
 )
-from .runner import CommandRunner, EphemerosError
+from .runner import CommandError, CommandRunner, EphemerosError
 
 __all__ = [
     "LIVE_ROOT_SUBVOL",
@@ -383,15 +383,31 @@ def get_status(
     reset_target = _read_state(state, "reset_target")
     auto_reset = _read_state(state, "auto_reset") == "1"
 
-    subvolumes = [info.path for info in list_subvolumes(top_mount, runner)]
-    presets = sorted(
-        {
-            match.group(1)
-            for path in subvolumes
-            for match in [_PRESET_SUBVOL_RE.match(path)]
-            if match is not None
-        }
-    )
+    subvolumes: list[str]
+    try:
+        subvolumes = [info.path for info in list_subvolumes(top_mount, runner)]
+        presets = sorted(
+            {
+                match.group(1)
+                for path in subvolumes
+                for match in [_PRESET_SUBVOL_RE.match(path)]
+                if match is not None
+            }
+        )
+    except (BtrfsError, CommandError, OSError):
+        # Unprivileged users (e.g. Control Center UI) cannot access unmounted
+        # /mnt/ephemeros-top or invoke CAP_SYS_ADMIN `btrfs subvolume list`;
+        # degrade cleanly to preset names in the persist blueprint directory.
+        subvolumes = []
+        presets_dir = persist_dir / "blueprint" / "presets"
+        if presets_dir.is_dir():
+            presets = sorted(
+                p.name
+                for p in presets_dir.iterdir()
+                if p.is_dir() and not p.name.startswith(".")
+            )
+        else:
+            presets = []
     return BtrfsStatus(
         active_baseline=active_baseline,
         reset_target=reset_target,

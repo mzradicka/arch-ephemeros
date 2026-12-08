@@ -755,6 +755,12 @@ def _phase_install(**ctx: object) -> None:
         append=append,
         kvm=bool(ctx["kvm"]),
     )
+    dots_repo = repo_root.parent / "ephemeros-dots"
+    if dots_repo.is_dir():
+        argv += [
+            "-virtfs",
+            f"local,path={dots_repo},mount_tag=ephemeros_dots,security_model=none,readonly=on",
+        ]
     print(f"vm-e2e[install]: {' '.join(argv)}", flush=True)
 
     with SerialSession(argv, timeout=cmd_timeout, use_pty=True) as term:
@@ -764,6 +770,11 @@ def _phase_install(**ctx: object) -> None:
         share = mount_repo_share(term)
         if not share.ok:
             raise HarnessError(f"failed to mount /mnt_repo from 9p share: {share.stdout}")
+        if dots_repo.is_dir():
+            term.run_cmd(
+                "mkdir -p /mnt_dots && mount -t 9p -o trans=virtio,version=9p2000.L,ro ephemeros_dots /mnt_dots 2>/dev/null || true",
+                timeout=30.0,
+            )
         _must(term, "test -x /mnt_repo/scripts/bootstrap.sh", on_fail="bootstrap.sh not shared")
         _must(term, "test -b /dev/vda", on_fail="16G virtio disk /dev/vda not present")
         term.run_cmd(

@@ -342,6 +342,16 @@ class GetStatusTests(unittest.TestCase):
         self.assertEqual(status, BtrfsStatus("preset:work", "golden", True, [], []))
         self.assertTrue(status.auto_reset)
 
+    def test_degrades_gracefully_when_top_mount_inaccessible(self) -> None:
+        (self.persist / "blueprint/presets/casual").mkdir(parents=True)
+        (self.persist / "blueprint/presets/work").mkdir(parents=True)
+        runner = FakeRunner(
+            {"btrfs subvolume list /mnt": (1, "", "ERROR: cannot access '/mnt'")}
+        )
+        status = get_status(Path("/mnt"), self.persist, runner)
+        self.assertEqual(status.subvolumes, [])
+        self.assertEqual(status.presets, ["casual", "work"])
+
 
 # --------------------------------------------------------------------------
 # reset_live_on_top

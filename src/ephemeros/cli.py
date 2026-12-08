@@ -474,6 +474,7 @@ def cmd_status(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
         "btrfs": status,
         "dots": {
             "active_preset": dots.active_preset,
+            "active_variant": dots.active_variant,
             "managed_links": len(dots.active_links),
             "broken_links": dots.broken_links,
             "modified_targets": dots.modified_targets,
