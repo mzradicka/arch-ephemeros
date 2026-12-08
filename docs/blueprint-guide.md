@@ -6,7 +6,8 @@ The running host is disposable; the blueprint is the thing you keep, review and
 diff. It lives at `/persist/blueprint/` (override with `--config-dir`).
 
 The bundled [`blueprint-template/`](../blueprint-template/README.md) is a
-secret-free starting point with two working presets.
+secret-free starting point with four themed presets: `casual` (default),
+`work`, `focus-niri` and `plain-hyprland`.
 
 ---
 
@@ -17,15 +18,23 @@ secret-free starting point with two working presets.
 ├── base.yaml                  # BaseConfig — machine defaults
 ├── projects.yaml              # ProjectsConfig — persistent checkouts
 ├── presets/
-│   ├── plain-hyprland/
+│   ├── casual/                # Hyprland + Niri; shell variants lucid/caelestia/niri
 │   │   ├── preset.yaml        # PresetConfig
 │   │   └── dots/
 │   │       ├── hypr/.config/hypr/hyprland.conf
+│   │       ├── hypr-caelestia/
+│   │       ├── niri/.config/niri/config.kdl
 │   │       ├── waybar/.config/waybar/{config.jsonc,style.css}
-│   │       └── kitty/.config/kitty/kitty.conf
-│   └── dev-work/
+│   │       └── waybar-niri/  fuzzel/  swaync/  kitty/
+│   ├── work/                  # Plasma + GNOME, Catppuccin Mocha Dark
+│   │   ├── preset.yaml
+│   │   └── dots/{plasma,kvantum,konsole,gnome,gtk,kitty,git}/
+│   ├── focus-niri/            # single scrolling-tiling Niri session
+│   │   ├── preset.yaml
+│   │   └── dots/{niri,waybar,fuzzel,mako,kitty,tmux,nvim,git}/
+│   └── plain-hyprland/        # stock Hyprland reference
 │       ├── preset.yaml
-│       └── dots/{hypr,waybar,kitty,git}/...
+│       └── dots/{hypr,waybar,kitty}/
 ├── local/                     # machine-specific overrides (git-ignored)
 └── secrets/                   # never committed (git-ignored)
 ```
@@ -46,26 +55,32 @@ missing keys take the documented default.
 | `version` | int | `1` | schema guard |
 | `username` | str | `arch` | `bootstrap.sh --user`, persist bindings, dotfile home |
 | `hostname` | str | `ephemeros` | `bootstrap.sh --hostname` |
-| `bootloader` | `systemd-boot` \| `limine` | `systemd-boot` | `bootloader sync`, `bootstrap.sh --bootloader` |
+| `bootloader` | `grub` \| `systemd-boot` \| `limine` | `systemd-boot` | `bootloader sync`, `bootstrap.sh --bootloader` (bundled template: `grub`) |
+| `grub_theme_mode` | `preset-sync` \| `unified` | `preset-sync` | `bootloader theme`, `bootstrap.sh` GRUB seeding |
+| `sddm_theme` | str | `astronaut` | `sddm switch` default greeter theme (`astronaut`, `qylock` or `silent`) |
 | `auto_reset` | bool | `false` | seeds `@persist/.state/auto_reset` with `--auto-reset` |
-| `default_preset` | preset name | `plain-hyprland` | must name a directory under `presets/` |
+| `default_preset` | preset name | `plain-hyprland` | must name a directory under `presets/` (bundled template: `casual`) |
 | `packages.pacman` | list[str] | `[]` | pacstrap set + `pkg diff` / `pkg clean` |
 | `packages.aur` | list[str] | `[]` | diffed against pacman's foreign set (`pacman -Qqm`) |
 | `packages.flatpak` | list[str] | `[]` | diffed against `flatpak list --app` |
 | `protected_packages` | list[str] | `[]` | never removed by `pkg clean` (the template lists them) |
 | `permanent_paths` | list[str] | `[]` | extra bind targets, merged into the registry |
 
-The bundled template declares a genuinely minimal system: `base`, `linux`,
+The bundled template declares a genuinely lean system: `base`, `linux`,
 `linux-firmware`, `btrfs-progs`, `mkinitcpio`, `systemd`, `networkmanager`,
-`sudo`, `polkit`, `git`, `github-cli`, `python`, `python-yaml`,
-`pyside6`, `hyprland`, `kitty`, the two XDG portals, and the PipeWire
-stack — plain Arch repositories, no vendor packages.
+`sudo`, `polkit`, `git`, `github-cli`, `python`, `python-yaml`, `pyside6`,
+`grub`, `efibootmgr`, `sddm`, the Qt6 theme dependencies (`qt6-svg`,
+`qt6-virtualkeyboard`, `qt6-declarative`, `qt6-5compat`, `qt6-multimedia*`),
+the PipeWire stack and `base-devel`, with `paru` as the single declared AUR
+package — plain Arch repositories, no vendor packages. Compositors and desktops
+(Hyprland, Niri, `plasma-meta`, GNOME) come from the presets, not the base.
 
 `bootstrap.sh` adds its own `REQUIRED_PACKAGES` to the parsed list
-(`base linux linux-firmware mkinitcpio systemd btrfs-progs networkmanager sudo
-polkit git github-cli python python-yaml hyprland`, plus `limine` when
-`--bootloader limine`), so a broken or empty blueprint can still produce a
-bootable host — with a fallback set if nothing parses at all.
+(`base linux btrfs-progs dosfstools networkmanager git python python-yaml
+python-pip polkit efibootmgr`), plus `grub`/`efibootmgr` for the GRUB path or
+`limine` for the Limine path, so a broken or empty blueprint can still produce
+a bootable host — with a fallback set (`FALLBACK_PACKAGES`) if nothing parses
+at all.
 
 ---
 
@@ -80,12 +95,56 @@ Parsed into `PresetConfig`:
 | `packages.pacman\|aur\|flatpak` | list[str] | no | `pkg diff --preset <name>` compares against this |
 | `dot_packages` | list[str] | no | must match directory names under `dots/` |
 | `services` | list[str] | no | units a session enables, e.g. `docker.service` |
+| `default_session` | str | no | preferred session (`hyprland`, `niri`, `plasma`, `gnome`, …) |
+| `sessions` | list[str] | no | every session this preset supports |
+| `shell_variants` | map | no | named flavour per session — see below |
+| `upstream_installers` | list | no | upstream dot/shell repos a variant can pull from — see below |
 
 **Naming rule** (enforced by `validate_preset_name`, and mirrored in the
 BusyBox hook): `^[a-z0-9][a-z0-9_-]{0,62}$`. Anything else fails with
 `INVALID_PRESET_NAME` — no dots, slashes, spaces or uppercase, because preset
 names become subvolume names (`@presets/<name>-root`), systemd/bootloader entry
 names and `ephemeros.reset=preset:<name>` values.
+
+### Shell variants and upstream installers
+
+A preset can expose several complete desktops through `shell_variants`. Each
+variant names the `session` it belongs to, the `dot_packages` it stows, an
+optional `upstream_installer` reference and a `description`:
+
+```yaml
+# presets/casual/preset.yaml (excerpt)
+default_session: hyprland
+sessions: [hyprland, niri]
+shell_variants:
+  lucid:
+    session: hyprland
+    upstream_installer: lucid
+    dot_packages: [hypr, waybar, fuzzel, swaync, kitty]
+  caelestia:
+    session: hyprland
+    upstream_installer: caelestia
+    dot_packages: [hypr-caelestia, kitty]
+  niri:
+    session: niri
+    dot_packages: [niri, waybar-niri, fuzzel, swaync, kitty]
+upstream_installers:
+  - name: lucid
+    url: https://github.com/Sn3akyy1/lucid.git
+    shell_variant: lucid
+  - name: caelestia
+    url: https://github.com/caelestia-dots/shell.git
+    shell_variant: caelestia
+```
+
+`dots apply --preset casual --variant lucid` links exactly that variant's
+`dot_packages` (an explicit `--pkg` list still wins) and records
+`active_variant` in the journal; unknown variant names fail with
+`SHELL_VARIANT_NOT_FOUND`. `session switch` resolves the variant bound to the
+target session and re-stows it automatically. `upstream_installers` entries
+(`name`, `repo`, `url`, `command`, `shell_variant`) register the upstream
+sources (Lucid, Caelestia) a variant's shell comes from, so the blueprint stays
+the declarative record without vendoring those trees.
 
 ### How a preset becomes a snapshot
 
@@ -145,6 +204,9 @@ projects:
 ## 5. Dotfile packages
 
 - Files are symlinked, never copied: the blueprint stays the source of truth.
+- A variant-aware apply (`dots apply --preset casual --variant niri`) links the
+  shell variant's own `dot_packages` and journalls `active_variant`;
+  `session switch <session>` picks the matching variant for you.
 - The link journal is `~/.local/state/ephemeros/active-dots.json` (override with
   `--state-dir`); it is what makes `dots apply` switchable and `dots reset`
   undoable.
@@ -152,9 +214,11 @@ projects:
   - `backup` (default) — move the existing file into the backup store,
   - `fail` — abort with a report,
   - `overwrite` — replace it.
-- `dots reload` (or the automatic reload after `apply`) runs `hyprctl reload` and
-  restarts running `waybar` / `hyprpaper` / `swaybg` processes. Outside Hyprland
-  it is a no-op.
+- `dots reload` (or the automatic reload after `apply`) probes the running
+  desktop: `hyprctl reload` + `waybar`/`hyprpaper`/`swaybg` restarts under
+  Hyprland, `niri msg action load-config-file` + `waybar`/`swaybg`/`swaync`/
+  `mako` restarts under Niri, KWin reconfigure (`qdbus6`) under KDE, and a
+  GNOME marker. Outside every known session it is a no-op.
 - `.git`, `.github`, `.state`, `__pycache__` are never treated as dot packages.
 
 ---
@@ -178,7 +242,7 @@ Before the first push, link the machine identity:
 
 ```bash
 sudo ephemeros-ctl link-account --username you --name "Your Name" \
-  --email you@example.com --repo you/blueprint
+  --email "<your-git-email>" --repo you/blueprint
 ephemeros-ctl link-account --show
 ephemeros-ctl link-account --unlink
 ```
@@ -219,11 +283,18 @@ tracked YAML — the bundled `dots/git/.gitconfig` only sets behaviour flags.
 
 | Error code | Cause |
 | --- | --- |
-| `CONFIG_VALIDATION_ERROR` | YAML is not a mapping, a required string is missing, a list has the wrong type, `version`/`auth_mode`/`bootloader` is invalid |
+| `CONFIG_VALIDATION_ERROR` | YAML is not a mapping, a required string is missing, a list has the wrong type, `version`/`auth_mode`/`bootloader`/`grub_theme_mode` is invalid |
 | `INVALID_PRESET_NAME` | preset slug outside `^[a-z0-9][a-z0-9_-]{0,62}$` |
 | `PRESET_NOT_FOUND` | named preset has no directory in the blueprint |
+| `SHELL_VARIANT_NOT_FOUND` | `dots apply --variant` names a variant absent from `shell_variants` |
+| `SESSION_NOT_FOUND` | `session switch` id is neither installed nor declared by any preset |
+| `INVALID_THEME` | unknown SDDM theme name or GRUB palette |
+| `THEME_NOT_INSTALLED` | `sddm switch` without the theme under `/usr/share/sddm/themes` (pass `--allow-uninstalled`) |
+| `INVALID_THEME_MODE` | `bootloader theme --mode` outside `preset-sync`/`unified` |
 | `INVALID_RESET_TARGET` | reset target not one of `golden`/`plain`/`preset:<name>`/`keep` |
 | `INVALID_PERSIST_PATH` | bind target normalises onto a system root |
+| `BINDING_NOT_FOUND` | `persist prepare --name` matches no registered binding |
+| `MISSING_ROOT_UUID` | no `--root-uuid`, `EPHEMEROS_ROOT_UUID` or `/persist/.state/root_uuid` |
 | `INVALID_PROMOTE_TARGET` | `pkg promote --target` is not `base` or `preset:<name>` |
 | `MISSING_BLUEPRINT_REPO` | push/pull requested but no repo configured or linked |
 | `TRACKED_ACCOUNT_PATH` | `save_account_config` refuses to write where git can see it |
@@ -241,6 +312,10 @@ template and fails if a preset ever drifts from these rules.
   most useful when the base is small.
 - One concern per dot package (`hypr`, `waybar`, `kitty`, `git`, `foot`, ...) so
   `dots apply --pkg` can mix them.
+- Offer several desktops from one preset with `shell_variants` (each variant
+  binds a session to its own `dot_packages`) instead of duplicating whole
+  presets; the bundled `casual` (lucid/caelestia/niri) and `work`
+  (plasma/gnome) are the reference pattern.
 - Prefer `git`-friendly plain files over generated ones; store secrets outside
   the blueprint and reference them from dotfiles by path.
 - Commit presets like code — `blueprint push` messages show up in your machine's

@@ -1,8 +1,8 @@
 # Architecture
 
 This document describes how an arch-ephemeros host is put together: the Btrfs
-volume model, the reset state machine, the boot-time hook, the systemd/polkit
-integration, and the Python module boundaries.
+volume model, the reset state machine, the boot-time hook, the session/theme
+layer, the systemd/polkit integration, and the Python module boundaries.
 
 - Command-line details: [`../README.md`](../README.md)
 - Boot entries and kernel parameters: [bootloader.md](bootloader.md)
@@ -26,10 +26,13 @@ integration, and the Python module boundaries.
 4. **Persistence is a registry, not a directory habit.** Every bind is declared
    (defaults + `permanent_paths.json`) and materialised as a systemd `.mount`
    unit, so boot order is explicit and no reset has to "restore files".
-5. **No secrets in git.** Identity/credential material lives in
+5. **Look and feel is persistent state.** The chosen SDDM theme, GRUB theme
+   mode, active session and tutorial opt-out live as small files in
+   `@persist/.state/` — a reset rebuilds the OS but never loses them.
+6. **No secrets in git.** Identity/credential material lives in
    `/persist/.state/`; the push path scans before and after staging.
-6. **Plain Arch.** Packages come from `core`/`extra`; nothing in this repo
-   assumes a vendor repo or custom kernel.
+7. **Plain Arch.** Packages come from `core`/`extra` (+ `paru` for declared AUR
+   entries); nothing in this repo assumes a vendor repo or custom kernel.
 
 ---
 
@@ -66,13 +69,17 @@ generated mount units.
 
 ```text
 top-level (subvolid=5)
-├── @golden-root ──────────────── baseline root
+├── @golden-root ──────────────── baseline root (lean: grub, sddm, Qt6 deps in base.yaml)
 ├── @golden-home ──────────────── baseline home
 ├── @presets
-│   ├── plain-hyprland-root      per-preset snapshot pairs
-│   ├── plain-hyprland-home
-│   ├── dev-work-root
-│   └── dev-work-home
+│   ├── casual-root              per-preset snapshot pairs
+│   ├── casual-home
+│   ├── work-root
+│   ├── work-home
+│   ├── focus-niri-root
+│   ├── focus-niri-home
+│   ├── plain-hyprland-root
+│   └── plain-hyprland-home
 ├── @live-root ────────────────── / (rebuilt at boot)
 ├── @live-home ────────────────── /home (rebuilt at boot)
 └── @persist ──────────────────── /persist
@@ -84,6 +91,11 @@ top-level (subvolid=5)
     │   ├── active_baseline          what the current session was built from
     │   ├── root_uuid                cached UUID of the root partition
     │   ├── permanent_paths.json     user-added bind registry
+    │   ├── sddm_theme               active greeter theme (astronaut|qylock|silent)
+    │   ├── grub_theme_mode          preset-sync | unified
+    │   ├── grub_theme_name          rendered GRUB palette (e.g. golden, work)
+    │   ├── active_session           last selected desktop session
+    │   ├── tutorial_disabled        "1" once the welcome tour is opted out
     │   └── local-config.yaml        machine overrides (ignored by git)
     ├── blueprint/               git clone of the blueprint repo
     ├── projects/                persistent checkouts
@@ -141,6 +153,7 @@ no copy, no restore, no reinstall.
 
 | Unit | When | Command |
 | --- | --- | --- |
+| `ephemeros-initrd-reset.service` | inside the initramfs (`/etc/initrd-release`), between `initrd-root-device.target` and `sysroot.mount` | `/usr/bin/ephemeros-initrd-reset` — systemd-initrd wrapper around the BusyBox hook |
 | `persist.mount` (generated) | `local-fs.target` | `mount -o subvol=@persist UUID=<root-uuid>` |
 | `ephemeros-persist-prepare.service` | `sysinit.target`, after `persist.mount` | `ephemeros-ctl persist prepare` |
 | generated `*.mount` bind units | after `persist.mount`, wanted by `multi-user.target` | bind-mount each registered path from `/persist/...` |
@@ -150,8 +163,13 @@ no copy, no restore, no reinstall.
 `ephemeros-persist-prepare.service` and `ephemeros-updater.timer` are enabled by
 `install.sh`; `bootstrap.sh` additionally enables `persist.mount`,
 `ephemeros-session-reset.service`, `ephemeros-persist-prepare.service` and
-`NetworkManager.service`, and sets `multi-user.target` as default (the Hyprland
-session is started by the user).
+`NetworkManager.service`, installs the `/etc/xdg/autostart/ephemeros-tutorial.desktop`
+welcome-tour entry and the `/etc/sddm.conf.d/10-ephemeros.conf` greeter drop-in,
+and — when SDDM is present — enables `sddm.service` with
+`graphical.target` as default; hosts without a greeter stay on
+`multi-user.target`. The mkinitcpio `install/ephemeros` builder adds the hook
+script and, on systemd initramfs, also embeds and enables
+`ephemeros-initrd-reset.service`.
 
 `schedule-reset --if-auto` is what makes the "resets every boot" behaviour
 self-arming: on session teardown it only writes a target when auto-reset is on,
@@ -221,59 +239,115 @@ concurrent runs out of each other.
 
 ---
 
-## 7. Dotfiles
+## 7. Dotfiles, variants and live reload
 
 `src/ephemeros/dotfiles.py` is a pure-Python, Stow-compatible engine:
 
 - A preset ships `dots/<pkg>/**` mirroring `$HOME`; `dot_packages` in
   `preset.yaml` selects which are linked.
+- A preset can declare **shell variants** (`shell_variants:`). `apply` with a
+  `variant` links that variant's `dot_packages` (precedence: *variant* >
+  explicit `--pkg` > preset `dot_packages`), so one preset can offer several
+  complete desktops (e.g. `casual` → `lucid`/`caelestia`/`niri`). The chosen
+  variant is journalled as `active_variant`.
 - `apply` unlinks what the previous package set linked, symlinks the new tree,
   and journals the mapping in `~/.local/state/ephemeros/active-dots.json`.
 - Existing non-managed files are moved into a backup store
   (`.../backups/`) under the `backup` policy — never deleted; `fail` aborts,
   `overwrite` replaces.
 - `reset` reverses the journal and restores backups unless `--no-restore`.
-- `reload` runs `hyprctl reload` and restarts the running
-  `waybar`/`hyprpaper`/`swaybg` daemons; it is a no-op outside a Hyprland
-  session (`HYPRLAND_INSTANCE_SIGNATURE` unset), so installs and CI never fail
-  on it.
+- `reload_desktop` probes each compositor **independently** and reloads only
+  what is actually running: Hyprland (`HYPRLAND_INSTANCE_SIGNATURE` →
+  `hyprctl reload`, then restart `waybar`/`hyprpaper`/`swaybg`), Niri
+  (`NIRI_SOCKET` → `niri msg action load-config-file`, restart
+  `waybar`/`swaybg`/`swaync`/`mako`), KDE (`KDE_FULL_SESSION`/`XDG_CURRENT_DESKTOP`
+  → `qdbus6 org.kde.KWin /KWin reconfigure`) and GNOME. Outside every known
+  session it is a clean no-op, so installs, CI and headless runs never fail on
+  it.
 
 ---
 
-## 8. Module map
+## 8. Sessions and themes
+
+Two modules keep the "look and feel is persistent state" invariant.
+
+### 8.1 Sessions (`src/ephemeros/sessions.py`)
+
+`list_sessions` merges installed Wayland/X11 `.desktop` entries (from
+`/usr/share/wayland-sessions` and `/usr/share/xsessions`) with the sessions
+every preset declares (`default_session` / `sessions`) and flags the active
+one from `@persist/.state/active_session`. `switch_session` journals the
+selection, mirrors SDDM's `[Last] Session=` in `state.conf` (when that path is
+writable), resolves which preset/variant owns the session and re-stows the
+matching dot packages through `apply_dots`, ending with a live reload. The CLI
+wraps it as `session list` / `session switch`.
+
+### 8.2 GRUB and SDDM themes (`src/ephemeros/themes.py`)
+
+- **GRUB gfxmenu** — `set_grub_theme_mode` renders
+  `<boot>/grub/themes/ephemeros/theme.txt` and `ephemeros-theme.cfg` from a
+  `GRUB_PRESET_PALETTES` entry, persists `grub_theme_mode` / `grub_theme_name`
+  under `@persist/.state`, keeps `GRUB_THEME=` in `/etc/default/grub` in sync
+  and (optionally) runs `grub-mkconfig`. Mode `preset-sync` adopts the active
+  preset's palette; mode `unified` freezes the one `unified` palette for every
+  entry.
+- **SDDM greeter** — three upstream Qt6 themes are known in
+  `SDDM_THEME_SPECS`: `astronaut` (Keyitdev), `qylock` (Darkkal44) and
+  `silent` (uiriansan). `install_sddm_theme` clones (or updates) the upstream
+  repo into `/usr/share/sddm/themes` and copies bundled `Fonts/`, or writes an
+  `--offline` placeholder; `switch_sddm_theme` writes
+  `/etc/sddm.conf.d/10-ephemeros.conf` and remembers the choice in
+  `@persist/.state/sddm_theme`. Unknown names raise `ThemeError`
+  (`INVALID_THEME`), switching an uninstalled theme raises `THEME_NOT_INSTALLED`
+  unless `--allow-uninstalled`.
+
+The CLI exposes `bootloader theme`, `sddm list|status|install|switch` and
+`session list|switch`; the GUI's "Desktop Session, SDDM & GRUB" box drives the
+same verbs (privileged ones via `pkexec`).
+
+---
+
+## 9. Module map
 
 ```text
 src/ephemeros/
 ├── runner.py        CommandRunner protocol, SubprocessRunner, FakeRunner (dry-run/tests)
-├── config.py        YAML schemas: BaseConfig, PresetConfig, ProjectsConfig,
-│                    AccountConfig; atomic_write_text(..., mode=0o600); validation codes
+├── config.py        YAML schemas: BaseConfig (bootloader: grub|systemd-boot|limine,
+│                    grub_theme_mode, sddm_theme), PresetConfig (default_session,
+│                    sessions, shell_variants, upstream_installers), ProjectsConfig,
+│                    AccountConfig; tutorial opt-out state; atomic_write_text; validation codes
 ├── btrfs.py         volume discovery, reset scheduling, persist bindings + mount units,
-│                    systemd-boot / limine entry generation
-├── dotfiles.py      stow-style engine, journal, backups, live desktop reload
+│                    systemd-boot / limine / GRUB entry generation (42_ephemeros grub.d)
+├── dotfiles.py      stow-style engine, variant-aware journal, backups, multi-desktop reload
+├── sessions.py      Wayland/X11 session discovery + switch, SDDM last-session mirror
+├── themes.py        switchable GRUB palettes + anime SDDM theme manager
 ├── packages.py      declared-vs-installed diff, cleanup, promote, nspawn golden update
 ├── github_sync.py   blueprint pull/push, gh repos/status/clone, secret gate, account link
 ├── cli.py           argparse tree + strict {"ok", "data"|"error"} envelope
-└── gui.py           PySide6 window/tray; CliBridge → `ephemeros-ctl --json`; pkexec
+└── gui.py           PySide6 window/tray + TutorialDialog; CliBridge → `ephemeros-ctl --json`; pkexec
 ```
 
 Boundaries worth respecting: config validation raises `ConfigValidationError`
-with a stable `code`; volume operations raise `BtrfsError`; credential issues
-raise `CredentialLeakError` (`SECRET_DETECTED`). The CLI is the only layer that
-turns exceptions into envelopes and exit codes, and the GUI consumes only
-envelopes — never internals.
+with a stable `code`; volume operations raise `BtrfsError`; theme/session
+operations raise `ThemeError` / `SessionError`; credential issues raise
+`CredentialLeakError` (`SECRET_DETECTED`). The CLI is the only layer that turns
+exceptions into envelopes and exit codes, and the GUI consumes only envelopes —
+never internals.
 
-Privileged CLI verbs (`PRIVILEGED_SUBCOMMANDS`, plus `pkg clean`) are prefixed
-with `pkexec` by the GUI, authorised through
+Privileged CLI verbs (`PRIVILEGED_SUBCOMMANDS` — `reset`, `schedule-reset`,
+`rollback-golden`, `bootloader`, `persist`, `update-golden` — plus `pkg clean`
+and the `sddm install|switch`, `session switch` and `tutorial enable|disable`
+pairs) are prefixed with `pkexec` by the GUI, authorised through
 `system/polkit/org.ephemeros.ctl.policy`.
 
 ---
 
-## 9. Trust boundaries
+## 10. Trust boundaries
 
 | Boundary | Mechanism |
 | --- | --- |
 | user ↔ system mutation | polkit action + `pkexec` for the CLI, no setuid helpers |
 | host ↔ GitHub | explicit `blueprint pull`/`push`, `gh`-provided auth, secret scan before/after staging |
 | session ↔ persistence | only registered bind targets cross the divide |
-| boot ↔ disk | mkinitcpio hook, no root filesystem writable before the snapshot swap |
+| boot ↔ disk | mkinitcpio hook (+ initrd systemd unit), no root filesystem writable before the snapshot swap |
 | tests ↔ host | `FakeRunner`/`CommandRunner` injection; nothing real executes during `unittest` |

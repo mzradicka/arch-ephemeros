@@ -11,6 +11,130 @@ CLI surface and blueprint schema.
 
 - Nothing yet. Add entries under `Unreleased` between releases.
 
+## [0.2.0] - 2026-12-08
+
+The themed release: GRUB becomes the default bootloader with switchable
+gfxmenu theme modes, the greeter becomes a swappable anime SDDM theme manager,
+the blueprint template ships four fully-themed presets (`casual`, `work`,
+`focus-niri`, `plain-hyprland`), sessions get a shared manager, and first-boot
+onboarding gains a persistent opt-out tutorial.
+
+### Added
+
+**Bootloader & themes**
+
+- GRUB entry generation (`src/ephemeros/btrfs.py`): `bootloader sync
+  --type grub` renders `/boot/grub/ephemeros.cfg` (managed header, live/golden/
+  preset menu entries with `--class`, microcode and `root=UUID=…
+  rootflags=subvol=@live-root`), installs the `/etc/grub.d/42_ephemeros`
+  snippet that sources it, and can run `grub-mkconfig -o /boot/grub/grub.cfg`
+  (`--no-mkconfig` skips it, `--grub-etc-dir` relocates the snippet); `auto`
+  detection now recognises a GRUB ESP.
+- Switchable GRUB gfxmenu theme modes (`src/ephemeros/themes.py`):
+  `ephemeros-ctl bootloader theme --mode preset-sync|unified [--preset … |
+  --theme …]` renders `<boot>/grub/themes/ephemeros/theme.txt` +
+  `ephemeros-theme.cfg` from `GRUB_PRESET_PALETTES` (golden/casual/work/
+  focus-niri/plain-hyprland/unified), keeps `GRUB_THEME=` in
+  `/etc/default/grub` in sync and persists the choice to
+  `@persist/.state/grub_theme_mode` / `grub_theme_name`.
+- Anime SDDM theme manager (`src/ephemeros/themes.py`): known themes
+  `astronaut` ([Keyitdev/sddm-astronaut-theme](https://github.com/Keyitdev/sddm-astronaut-theme)),
+  `qylock` ([Darkkal44/qylock](https://github.com/Darkkal44/qylock)) and
+  `silent` ([uiriansan/SilentSDDM](https://github.com/uiriansan/SilentSDDM));
+  `sddm list|status|install|switch` with `--offline` placeholders, bundled
+  `Fonts/` copying, per-theme Qt6 dependency specs and a GreeterEnvironment
+  for `silent`; activation writes `/etc/sddm.conf.d/10-ephemeros.conf` and
+  journals the selection in `@persist/.state/sddm_theme`.
+- Shared session manager (`src/ephemeros/sessions.py`): `session list` merges
+  installed Wayland/X11 `.desktop` entries with preset-declared sessions;
+  `session switch <id> [--preset … --variant …]` journals
+  `@persist/.state/active_session`, mirrors SDDM's `[Last] Session=` in
+  `state.conf` and re-stows the matching variant's dot packages with a live
+  reload (`--no-dots`, `--no-reload`, `--sddm-state` available).
+- Persistent-opt-out login tutorial (`src/ephemeros/gui.py`): four-page
+  `TutorialDialog` welcome tour reachable via `ephemeros-ui --tutorial` or
+  `--tutorial-autostart`, autostarted through
+  `/etc/xdg/autostart/ephemeros-tutorial.desktop`; "Don't show at startup"
+  writes `@persist/.state/tutorial_disabled` so the opt-out survives resets,
+  and `ephemeros-ctl tutorial status|enable|disable` manages it from the CLI.
+- Variant-aware dotfiles: `dots apply --variant <name>` links the shell
+  variant's `dot_packages` and records `active_variant` in the journal; live
+  reload now also covers Niri (`niri msg action load-config-file`,
+  `waybar`/`swaybg`/`swaync`/`mako` restarts) and KDE (KWin reconfigure via
+  `qdbus6`) / GNOME sessions, each probed by environment.
+- `ephemeros-ctl status` additionally reports the tutorial opt-out, the active
+  session and the GRUB mode / SDDM theme from `@persist`.
+
+**Blueprint**
+
+- Lean themed `base.yaml`: `bootloader: grub`, `grub_theme_mode: preset-sync`,
+  `sddm_theme: astronaut`, `default_preset: casual`, `paru` (AUR), `grub`,
+  `efibootmgr`, `sddm` and the Qt6 theme dependencies, expanded
+  `protected_packages`.
+- Four presets replace the old two: **`casual`** (Hyprland + Niri with the
+  `lucid`, `caelestia` and `niri` shell variants delivered by
+  `upstream_installers` incl. [caelestia-dots/shell](https://github.com/caelestia-dots/shell)),
+  **`work`** (KDE Plasma / GNOME in Catppuccin Mocha Dark via Kvantum,
+  Konsole, dconf and GTK overrides), **`focus-niri`** (scrolling-tiling Niri
+  with mako, tmux, Neovim) and **`plain-hyprland`** (stock reference).
+- `preset.yaml` schema gains `default_session`, `sessions`, `shell_variants`
+  (`session`, `dot_packages`, `upstream_installer`, `description`) and
+  `upstream_installers` (`name`, `repo`, `url`, `command`, `shell_variant`)
+  (`src/ephemeros/config.py`).
+- System assets: `system/sddm/10-ephemeros.conf`,
+  `system/grub/themes/ephemeros-unified/theme.txt`,
+  `system/xdg/ephemeros-tutorial.desktop`.
+
+**Installer, bootstrap, ISO, VM harness**
+
+- `bootstrap.sh` defaults to `--bootloader grub` + `--preset casual`, installs
+  GRUB with `grub-install --no-nvram --removable` (standard *and* fallback EFI
+  paths so OVMF without preserved NVRAM boots), seeds the GRUB theme assets,
+  drops the SDDM drop-in, enables `sddm.service` + `graphical.target`, and
+  installs the tutorial autostart entry.
+- `install.sh` additionally installs the XDG autostart entry, the SDDM
+  drop-in, the GRUB theme assets and the new systemd/initrd units.
+- ISO profile bumped to `arch-ephemeros-0.2.0` (live env stays minimal: GRUB +
+  `efibootmgr` join the installer tooling); `ephemeros-live-setup` defaults to
+  `--bootloader grub`.
+- QEMU E2E harness: the install phase runs `bootstrap.sh --bootloader grub
+  --preset casual --vm-serial`; the disk phase asserts the GRUB layout
+  (`grub.cfg`, `ephemeros.cfg`, `42_ephemeros`), the SDDM drop-in and the
+  tutorial autostart file, hot-swaps `casual` variants (`lucid` → `niri`) via
+  `dots apply --variant`, exercises `tutorial disable`, and after the
+  `golden` and `preset:work` resets asserts the tutorial opt-out, persistent
+  files and `~/.config` ownership survived.
+
+### Changed
+
+- Default reset/boot flow now leads with GRUB; `systemd-boot` and `limine`
+  remain first-class (`bootloader sync --type …`, `base.yaml bootloader:`).
+- `bootstrap.sh --bootloader` default is `grub` (was `systemd-boot`);
+  `REQUIRED_PACKAGES` trimmed since the blueprint `base.yaml` now carries the
+  desktop layer.
+- Docs and showcase refresh for the themed presets and r/unixporn-inspired
+  upstreams.
+
+### Fixed
+
+- `prepare_persist_dirs` now chowns intermediate home parent directories, so
+  `~/.config` comes back owned by the user (with sane permissions) after a
+  preset reset (verified in the VM E2E harness).
+
+### Removed
+
+- The `dev-work` preset from `blueprint-template/` — superseded by `work`,
+  `casual` and `focus-niri`.
+
+## [0.1.1] - 2026-12-07
+
+Patch release for the ISO build path.
+
+### Fixed
+
+- `scripts/build-iso.sh` creates the `mkarchiso` work directory before
+  building, so full ISO builds no longer fail on a missing `work/` path.
+
 ## [0.1.0] - 2026-12-07
 
 First alpha release: a minimal plain-Arch + Hyprland workstation whose root and
@@ -135,5 +259,7 @@ preset swapping, and secret-free GitHub blueprint sync.
   `dots reload`.
 - ISO artefacts in CI depend on loop devices being available in the container.
 
-[Unreleased]: https://github.com/mzradicka/arch-ephemeros/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/mzradicka/arch-ephemeros/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/mzradicka/arch-ephemeros/releases/tag/v0.2.0
+[0.1.1]: https://github.com/mzradicka/arch-ephemeros/releases/tag/v0.1.1
 [0.1.0]: https://github.com/mzradicka/arch-ephemeros/releases/tag/v0.1.0

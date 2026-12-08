@@ -44,11 +44,12 @@ without KVM, where it reports `FAIL` instead of hanging.
 
 ## 2. Getting an ISO
 
-Either build the project ISO (full build needs root + `archiso` on Arch):
+Either build the project ISO (full build needs root + `archiso` on Arch; the
+profile is stamped `0.2.0` by default):
 
 ```bash
-sudo bash scripts/build-iso.sh --version 0.1.0 --out build --work work/iso
-# build/arch-ephemeros-0.1.0-x86_64.iso
+sudo bash scripts/build-iso.sh --out build --work work/iso
+# build/arch-ephemeros-0.2.0-x86_64.iso
 ```
 
 or let the harness fetch a stock Arch ISO:
@@ -75,8 +76,8 @@ scripts/vm-test.sh --mode e2e   --iso <path>            # default mode
 | Mode | What it does |
 | --- | --- |
 | `iso` | Boots the ISO, waits for a root shell on the serial console, verifies `ephemeros-ctl --help` answers and/or mounts the `ephemeros` 9p share. Proves the media is bootable and the tooling is on it. |
-| `disk` | Runs the same install-then-boot flow as `e2e` (identical wiring in the driver's `main()`; `e2e` is the default name to use). |
-| `e2e` | The full contract, in order: 1) boot the ISO with a 16 GiB sparse virtio disk plus the repo over 9p; 2) run `bootstrap.sh --disk /dev/vda --unattended` from `/mnt_repo` and wire `serial-getty@ttyS0` root autologin; 3) reboot onto the installed disk; 4) verify `@live-root`, `@live-home` and `@persist` are mounted and the bootloader preset entries exist; 5) seed ephemeral files, a persistent project and a NetworkManager profile; 6) live dotfile switch and undo with `ephemeros-ctl dots apply` / `dots reset`; 7) schedule a `golden` reset, reboot, assert the ephemeral files are **gone** while the persistent ones **survived**; 8) schedule `preset:dev-work`, reboot, assert `active_baseline` matches. |
+| `disk` | Runs the installed-disk verification phases directly against an existing `--disk` (the driver's `_phase_installed_disk`; `e2e` is the full name to use). |
+| `e2e` | The full contract, in order: 1) boot the ISO with a 16 GiB sparse virtio disk plus the repo over 9p; 2) run `bootstrap.sh --disk /dev/vda --bootloader grub --preset casual --vm-serial --unattended` from `/mnt_repo` and wire `serial-getty@ttyS0` root autologin; 3) reboot onto the installed disk — GRUB is installed `--no-nvram --removable`, so OVMF without preserved NVRAM boots it; 4) verify `@live-root`, `@live-home` and `@persist` are mounted, the GRUB layout exists (`/boot/grub/grub.cfg`, `/boot/grub/ephemeros.cfg`, `/etc/grub.d/42_ephemeros`; legacy systemd-boot disks fall back to entry checks), the SDDM drop-in `/etc/sddm.conf.d/10-ephemeros.conf` and the autostart `/etc/xdg/autostart/ephemeros-tutorial.desktop` landed; 5) seed ephemeral files, a persistent project and a NetworkManager profile; 6) live variant switch with `ephemeros-ctl dots apply --preset casual --variant lucid` → `--variant niri` → `dots reset`, asserting the `kitty.conf` / `niri/config.kdl` symlinks appear and disappear; 6b) `tutorial disable` writes the `@persist/.state/tutorial_disabled` marker; 7) schedule a `golden` reset, reboot, assert the ephemeral files are **gone** while the persistent ones — including the tutorial opt-out — **survived**; 8) schedule `preset:work`, reboot, assert `active_baseline` matches, the tutorial is still disabled, persistent files survived, and `~/.config` came back user-owned after `persist prepare`. |
 
 ### Options
 
@@ -118,12 +119,14 @@ qemu-system-x86_64
 `SerialSession` is a context manager around the QEMU child process using a
 `pty`:
 
-- readiness: waits up to 180 s, either for a `login:` prompt or for a `true`
-  command to answer cleanly (idle 3 s), so autologin and banner noise both work;
+- readiness: waits up to the boot timeout (240 s for `iso`, 300 s for `e2e`),
+  either for a `login:` prompt or for a `true` command to answer cleanly
+  (idle 3 s), so autologin and banner noise both work;
 - every command is wrapped with the sentinel `echo "__EPH_RC=$?__"` and parsed by
   `__EPH_RC=(\d+)__`, so `run_cmd()` always returns an exact
   `(stdout, returncode)` pair regardless of what the guest printed;
-- default command timeout 120 s, boot timeouts 240 s (`iso`) / 300 s (`e2e`);
+- per-command timeout defaults to 60 s (`iso`) / 180 s (`e2e`); the in-guest
+  `bootstrap.sh` step is given a 1800 s budget;
 - failures raise `HarnessError` or `SerialTimeout`, and `SerialTimeout` carries
   the last 400 characters of console output for post-mortem reading.
 
@@ -134,7 +137,7 @@ qemu-system-x86_64 -machine q35,accel=kvm -cpu host -m 4096 -smp 2 \
   -display none -serial stdio \
   -drive if=pflash,format=raw,readonly=on,file=/usr/share/ovmf/OVMF_CODE_4M.fd \
   -drive if=pflash,format=raw,file=build/vm-ovmf-vars.fd \
-  -cdrom build/arch-ephemeros-0.1.0-x86_64.iso \
+  -cdrom build/arch-ephemeros-0.2.0-x86_64.iso \
   -netdev user,id=net0 -device virtio-net-pci,netdev=net0
 ```
 
@@ -144,7 +147,11 @@ Inside the guest the interesting assertions are:
 findmnt -no SOURCE /                      # ... 2 rootflags=subvol=@live-root
 btrfs subvolume list / | grep -E '@(golden|live|presets|persist)'
 cat /persist/.state/active_baseline
-grep -h options /boot/loader/entries/ephemeros-*.conf
+ls /boot/grub/grub.cfg /boot/grub/ephemeros.cfg /etc/grub.d/42_ephemeros   # GRUB mode
+grep -h options /boot/loader/entries/ephemeros-*.conf                      # legacy systemd-boot disks
+test -f /etc/sddm.conf.d/10-ephemeros.conf                                 # greeter drop-in
+test -f /etc/xdg/autostart/ephemeros-tutorial.desktop                      # tutorial autostart
+cat /persist/.state/tutorial_disabled
 ```
 
 ---
