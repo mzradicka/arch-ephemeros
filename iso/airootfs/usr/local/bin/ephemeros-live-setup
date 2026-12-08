@@ -19,11 +19,11 @@ Options:
   -n, --dry-run      Print the bootstrap.sh command that would run, exit 0.
 
 Defaults applied unless overridden by passed-through flags:
-  --user arch  --hostname ephemeros  --bootloader systemd-boot
+  --user arch  --hostname ephemeros  --bootloader grub
 
 Examples:
   ephemeros-live-setup --disk /dev/vda
-  ephemeros-live-setup --disk /dev/vda --preset dev-work --unattended
+  ephemeros-live-setup --disk /dev/vda --preset casual --unattended
 EOF
 }
 
@@ -47,7 +47,7 @@ has_flag() {
 cmd=(bash "$BOOTSTRAP")
 has_flag --user || cmd+=(--user arch)
 has_flag --hostname || cmd+=(--hostname ephemeros)
-has_flag --bootloader || cmd+=(--bootloader systemd-boot)
+has_flag --bootloader || cmd+=(--bootloader grub)
 cmd+=("${args[@]}")
 
 if [[ $dry_run -eq 1 ]]; then

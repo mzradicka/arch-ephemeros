@@ -87,10 +87,10 @@ class ProfiledefTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         values = result.stdout.splitlines()
         self.assertEqual(values[0], "arch-ephemeros")
-        self.assertEqual(values[1], "EPHEMEROS_010")
+        self.assertEqual(values[1], "EPHEMEROS_020")
         self.assertEqual(values[2], "arch-ephemeros")
         self.assertEqual(values[3], "Arch Ephemeros Live & Installer ISO")
-        self.assertEqual(values[4], "0.1.0")
+        self.assertEqual(values[4], "0.2.0")
         self.assertEqual(values[5], "arch")
         self.assertEqual(values[6], "x86_64")
         self.assertEqual(values[7], "pacman.conf")
@@ -131,6 +131,8 @@ class PackagesTests(unittest.TestCase):
             "mkinitcpio",
             "syslinux",
             "edk2-shell",
+            "grub",
+            "efibootmgr",
         ):
             self.assertIn(pkg, lines, f"missing package: {pkg}")
 
@@ -146,6 +148,8 @@ class AirootfsTests(unittest.TestCase):
         text = MOTD.read_text(encoding="utf-8")
         self.assertIn("ephemeros-live-setup", text)
         self.assertIn("ephemeros-ctl", text)
+        self.assertIn("(v0.2.0)", text)
+        self.assertIn("--preset casual", text)
 
     def test_autologin_unit_configures_root_tty1(self) -> None:
         text = AUTOLOGIN.read_text(encoding="utf-8")
@@ -178,7 +182,7 @@ class LiveSetupTests(unittest.TestCase):
         for expected in (
             "--user arch",
             "--hostname ephemeros",
-            "--bootloader systemd-boot",
+            "--bootloader grub",
             "--disk /dev/vda",
             "--unattended",
         ):
@@ -188,11 +192,20 @@ class LiveSetupTests(unittest.TestCase):
         result = run(BASH, str(LIVE_SETUP), "--help")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("--dry-run", result.stdout)
+        self.assertIn("--bootloader grub", result.stdout)
+        self.assertIn("--preset casual", result.stdout)
 
 
 class BuilderContractTests(unittest.TestCase):
     def setUp(self) -> None:
         self.text = BUILD_SCRIPT.read_text(encoding="utf-8")
+
+    def test_version_defaults_to_020(self) -> None:
+        self.assertIn('VERSION="0.2.0"', self.text)
+        self.assertIn("default: 0.2.0", self.text)
+
+    def test_grub_tooling_required_in_profile_check(self) -> None:
+        self.assertRegex(self.text, r"mkinitcpio grub efibootmgr")
 
     def test_build_mode_requires_root_and_mkarchiso(self) -> None:
         self.assertIn("mkarchiso", self.text)

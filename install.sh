@@ -7,14 +7,16 @@
 # checkout it was run from), builds a venv at <prefix>/.venv with
 # --system-site-packages, installs the package (plus the [gui] extra with
 # --with-gui), symlinks ephemeros-ctl / ephemeros-ui into a bin directory and,
-# when running as root, drops the polkit rule, desktop entry and systemd
-# units/timers into their system locations. --dry-run prints the plan and
-# changes nothing.
+# when running as root, drops the polkit rule, desktop entries (app + tutorial
+# autostart), the SDDM drop-in, the GRUB theme assets and the systemd
+# units/timers into their system locations. --dry-run prints the plan
+# (including the root-only steps) and changes nothing.
 set -euo pipefail
 
 REPO_URL="https://github.com/mzradicka/arch-ephemeros.git"
 REF="main"
 PREFIX="/opt/arch-ephemeros"
+BIN_DIR=""
 WITH_GUI=0
 RUN_BOOTSTRAP=0
 DRY_RUN=0
@@ -30,6 +32,8 @@ Options:
   --ref <branch/tag>  Branch or tag to install (default: main).
   --prefix <dir>      Install root, venv lives at <dir>/.venv
                       (default: /opt/arch-ephemeros).
+  --bin-dir <dir>     Directory for the ephemeros-ctl / ephemeros-ui symlinks
+                      (default: /usr/local/bin as root, ~/.local/bin otherwise).
   --with-gui          Also install the PySide6 extra (.[gui]).
   --bootstrap         Hand off to scripts/bootstrap.sh after installing.
                       Extra arguments after `--` are forwarded to it.
@@ -69,6 +73,9 @@ while [[ $# -gt 0 ]]; do
     --prefix)     [[ $# -ge 2 && -n "$2" ]] || fail "--prefix requires a value"
                   PREFIX="$2"; shift 2 ;;
     --prefix=*)   PREFIX="${1#*=}"; shift ;;
+    --bin-dir)    [[ $# -ge 2 && -n "$2" ]] || fail "--bin-dir requires a value"
+                  BIN_DIR="$2"; shift 2 ;;
+    --bin-dir=*)  BIN_DIR="${1#*=}"; shift ;;
     --with-gui)   WITH_GUI=1; shift ;;
     --bootstrap)  RUN_BOOTSTRAP=1; shift ;;
     --dry-run)    DRY_RUN=1; shift ;;
@@ -83,6 +90,11 @@ if [[ -z "${PREFIX}" || "${PREFIX:0:1}" != "/" ]]; then
 fi
 PREFIX="${PREFIX%/}"
 [[ -n "$PREFIX" ]] || PREFIX="/"
+if [[ -n "$BIN_DIR" ]]; then
+  [[ "${BIN_DIR:0:1}" == "/" ]] || fail "--bin-dir must be an absolute path (got: $BIN_DIR)"
+  BIN_DIR="${BIN_DIR%/}"
+  [[ -n "$BIN_DIR" ]] || BIN_DIR="/"
+fi
 
 # --------------------------------------------------------- source discovery -
 
@@ -135,7 +147,9 @@ run "$VENV_DIR/bin/pip" install --no-build-isolation --upgrade "$PKG_SPEC"
 
 # ------------------------------------------------------------------ bindir --
 
-if [[ "$(id -u)" -eq 0 ]]; then
+if [[ -n "$BIN_DIR" ]]; then
+  say "using custom bin directory: $BIN_DIR"
+elif [[ "$(id -u)" -eq 0 ]]; then
   BIN_DIR="/usr/local/bin"
 else
   BIN_DIR="${HOME:-/root}/.local/bin"
@@ -147,11 +161,37 @@ run ln -sfn "$VENV_DIR/bin/ephemeros-ui" "$BIN_DIR/ephemeros-ui"
 
 # --------------------------------------------------- root-only system files -
 
-if [[ "$(id -u)" -eq 0 ]]; then
+# In dry-run the root plan is printed even on unprivileged hosts; run() never
+# executes anything in that mode, so this stays safe and fully printable.
+if [[ "$(id -u)" -eq 0 ]] || (( DRY_RUN )); then
   run install -Dm644 "$SOURCE_DIR/system/polkit/org.ephemeros.ctl.policy" \
     /usr/share/polkit-1/actions/org.ephemeros.ctl.policy
   run install -Dm644 "$SOURCE_DIR/system/desktop/ephemeros-ui.desktop" \
     /usr/share/applications/ephemeros-ui.desktop
+  if [[ -f "$SOURCE_DIR/system/xdg/ephemeros-tutorial.desktop" ]]; then
+    run install -Dm644 "$SOURCE_DIR/system/xdg/ephemeros-tutorial.desktop" \
+      /etc/xdg/autostart/ephemeros-tutorial.desktop
+  fi
+  if [[ -f "$SOURCE_DIR/system/sddm/10-ephemeros.conf" ]]; then
+    run install -Dm644 "$SOURCE_DIR/system/sddm/10-ephemeros.conf" \
+      /etc/sddm.conf.d/10-ephemeros.conf
+  fi
+  GRUB_THEME_SRC="$SOURCE_DIR/system/grub/themes/ephemeros-unified"
+  if [[ -d "$GRUB_THEME_SRC" ]]; then
+    if (( DRY_RUN )); then
+      run mkdir -p /boot/grub/themes/ephemeros-unified
+      run /usr/bin/sh -c \
+        "cp -a '$GRUB_THEME_SRC/.' /boot/grub/themes/ephemeros-unified/ && chmod 644 /boot/grub/themes/ephemeros-unified/*"
+      [[ -d /boot/grub ]] ||
+        say "note: /boot/grub is not present on this host; the plan targets it once GRUB is installed"
+    elif [[ -d /boot/grub ]]; then
+      run mkdir -p /boot/grub/themes/ephemeros-unified
+      run /usr/bin/sh -c \
+        "cp -a '$GRUB_THEME_SRC/.' /boot/grub/themes/ephemeros-unified/ && chmod 644 /boot/grub/themes/ephemeros-unified/*"
+    else
+      say "note: /boot/grub not present; skipping GRUB theme assets (bootstrap.sh installs them)"
+    fi
+  fi
   shopt -s nullglob
   for unit in "$SOURCE_DIR"/system/systemd/*.service "$SOURCE_DIR"/system/systemd/*.timer; do
     base_unit="$(basename -- "$unit")"

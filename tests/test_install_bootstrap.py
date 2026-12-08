@@ -50,6 +50,7 @@ class InstallScriptTests(unittest.TestCase):
             "--repo-url",
             "--ref",
             "--prefix",
+            "--bin-dir",
             "--with-gui",
             "--bootstrap",
             "--dry-run",
@@ -79,6 +80,28 @@ class InstallScriptTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("scripts/bootstrap.sh", result.stdout)
         self.assertIn("--disk /dev/vda", result.stdout)
+
+    def test_dry_run_custom_bin_dir(self) -> None:
+        result = run_bash("install.sh", "--dry-run", "--bin-dir", "/usr/local/sbin")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("/usr/local/sbin/ephemeros-ctl", result.stdout)
+        self.assertIn("/usr/local/sbin/ephemeros-ui", result.stdout)
+
+    def test_dry_run_relative_bin_dir_fails(self) -> None:
+        result = run_bash("install.sh", "--dry-run", "--bin-dir", "relative/bin")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("--bin-dir", result.stderr)
+
+    def test_dry_run_plans_v020_desktop_integration(self) -> None:
+        # Root-only steps are printed by --dry-run even on unprivileged hosts.
+        result = run_bash("install.sh", "--dry-run")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        out = result.stdout
+        self.assertIn("/usr/share/applications/ephemeros-ui.desktop", out)
+        self.assertIn("/etc/xdg/autostart/ephemeros-tutorial.desktop", out)
+        self.assertIn("/etc/sddm.conf.d/10-ephemeros.conf", out)
+        self.assertIn("/boot/grub/themes/ephemeros-unified", out)
+        self.assertIn("install -Dm644", out)
 
     def test_unknown_option_fails(self) -> None:
         result = run_bash("install.sh", "--no-such-flag")
@@ -132,6 +155,59 @@ class BootstrapScriptTests(unittest.TestCase):
         self.assertIn("pacstrap -K /mnt", out)
         self.assertIn("parted", out)
         self.assertIn("mkfs.btrfs", out)
+        # systemd-boot branch stays untouched by the v0.2.0 GRUB default.
+        self.assertIn("bootctl --esp-path=/boot --no-variables install", out)
+        self.assertNotIn("grub-install", out)
+        self.assertIn("bootloader sync --type systemd-boot", out)
+
+    def test_dry_run_default_bootloader_and_preset_v020(self) -> None:
+        result = run_bash(*self.DRY_BASE, "--disk", "/dev/vda")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("bootloader=grub", result.stdout)
+        self.assertIn("preset=casual", result.stdout)
+
+    def test_dry_run_grub_bootloader_plan(self) -> None:
+        result = run_bash(
+            *self.DRY_BASE,
+            "--disk",
+            "/dev/vda",
+            "--bootloader",
+            "grub",
+            "--preset",
+            "casual",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        out = result.stdout
+        self.assertIn(
+            "grub-install --target=x86_64-efi --efi-directory=/boot "
+            "--bootloader-id=GRUB --no-nvram --removable",
+            out,
+        )
+        self.assertIn("GRUB_DISABLE_SUBMENU=y", out)
+        self.assertIn("GRUB_DISABLE_OS_PROBER=true", out)
+        self.assertIn("bootloader theme --mode preset-sync --preset casual --no-mkconfig", out)
+        self.assertIn("bootloader sync --type grub", out)
+        self.assertIn("/boot/grub/themes/ephemeros-unified", out)
+        self.assertIn("/etc/sddm.conf.d/10-ephemeros.conf", out)
+        self.assertIn("/etc/xdg/autostart/ephemeros-tutorial.desktop", out)
+        self.assertIn("enable sddm.service", out)
+        self.assertIn("set-default graphical.target", out)
+        self.assertNotIn("bootctl", out)
+        # pacstrap list must carry the GRUB tooling packages.
+        packages_line = next(ln for ln in out.splitlines() if ln.startswith("bootstrap: packages:"))
+        for pkg in ("grub", "efibootmgr", "base", "linux", "btrfs-progs", "dosfstools",
+                    "networkmanager", "git", "python", "python-yaml", "python-pip", "polkit"):
+            self.assertIn(pkg, packages_line.split())
+
+    def test_dry_run_vm_serial_grub_console(self) -> None:
+        result = run_bash(*self.DRY_BASE, "--disk", "/dev/vda", "--vm-serial")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        out = result.stdout
+        self.assertIn("serial-getty@ttyS0", out)
+        self.assertIn("/boot/grub/ephemeros.cfg", out)
+        self.assertIn("console=ttyS0,115200", out)
+        self.assertIn("GRUB_CMDLINE_LINUX_DEFAULT", out)
+        self.assertIn("grub-mkconfig -o /boot/grub/grub.cfg", out)
 
     def test_dry_run_installs_mkinitcpio_hook_and_ctl_steps(self) -> None:
         result = run_bash(*self.DRY_BASE, "--disk", "/dev/vda")
@@ -141,7 +217,7 @@ class BootstrapScriptTests(unittest.TestCase):
         self.assertIn("/etc/initcpio/hooks/ephemeros", out)
         self.assertIn("ephemeros filesystems", out)
         self.assertIn("mkinitcpio -P", out)
-        self.assertIn("bootctl", out)
+        self.assertIn("grub-install --target=x86_64-efi", out)
         self.assertIn("ephemeros-ctl persist sync", out)
         self.assertIn("ephemeros-ctl bootloader sync", out)
         self.assertIn("/opt/arch-ephemeros", out)
@@ -153,6 +229,7 @@ class BootstrapScriptTests(unittest.TestCase):
         self.assertIn("limine install", out)
         self.assertIn("bootloader sync --type limine", out)
         self.assertNotIn("bootctl", out)
+        self.assertNotIn("grub-install", out)
         # nvme-style disk names take a 'p' partition separator.
         self.assertIn("/dev/nvme0n1p1", out)
 

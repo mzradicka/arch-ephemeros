@@ -15,7 +15,7 @@ RELENG_DIR="/usr/share/archiso/configs/releng"
 MODE="build"
 OUT_DIR="build"
 WORK_DIR="work/iso"
-VERSION="0.1.0"
+VERSION="0.2.0"
 SERIAL_CONSOLE="console=ttyS0,115200"
 
 usage() {
@@ -28,7 +28,7 @@ Options:
                     installation required.
   --out <dir>       Output directory for the built ISO (default: build/).
   --work <dir>      mkarchiso work directory (default: work/iso).
-  --version <ver>   ISO version stamped into profiledef.sh (default: 0.1.0).
+  --version <ver>   ISO version stamped into profiledef.sh (default: 0.2.0).
   -h, --help        Show this help and exit.
 
 Full builds require root and the `archiso` package (mkarchiso).
@@ -91,8 +91,8 @@ check_profile() {
   if grep -qi 'cachyos' "$PROFILE_DIR/packages.x86_64"; then
     err "iso/packages.x86_64 must stay on plain Arch (CachyOS reference found)"
   fi
-  for pkg in base linux linux-firmware btrfs-progs arch-install-scripts \
-    networkmanager git github-cli python python-yaml mkinitcpio; do
+  for pkg in base linux linux-firmware btrfs-progs dosfstools arch-install-scripts \
+    networkmanager git github-cli python python-yaml mkinitcpio grub efibootmgr; do
     grep -qxF "$pkg" "$PROFILE_DIR/packages.x86_64" ||
       err "iso/packages.x86_64 missing required package: $pkg"
   done

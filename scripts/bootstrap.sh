@@ -3,7 +3,8 @@
 #
 # Partitions <disk> (512MiB FAT32 ESP + remaining Btrfs), creates the
 # @golden-root / @golden-home / @presets / @persist subvolume layout, pacstraps
-# a plain Arch + Hyprland base from the blueprint, installs arch-ephemeros into
+# a plain Arch desktop base from the blueprint (v0.2.0 defaults: GRUB
+# bootloader, SDDM greeter, casual preset), installs arch-ephemeros into
 # /opt/arch-ephemeros inside the target, wires the mkinitcpio ephemeros hook,
 # installs the bootloader, generates @persist mount units and boot entries via
 # ephemeros-ctl, and snapshots the golden pair into @live-* plus a cached
@@ -19,23 +20,24 @@ DISK=""
 TARGET="/mnt"
 USERNAME="arch"
 SYSTEM_HOSTNAME="ephemeros"
-BOOTLOADER="systemd-boot"
+BOOTLOADER="grub"
 BLUEPRINT=""
-PRESET="plain-hyprland"
+PRESET="casual"
 AUTO_RESET=0
 UNATTENDED=0
 VM_SERIAL=0
 DRY_RUN=0
 
+# Minimal set the installer itself always needs; the full desktop list comes
+# from blueprint base.yaml (grub, sddm, qt6-*, ...). Kept lean on purpose.
+REQUIRED_PACKAGES=(
+  base linux btrfs-progs dosfstools networkmanager git
+  python python-yaml python-pip polkit efibootmgr
+)
 FALLBACK_PACKAGES=(
   base linux linux-firmware mkinitcpio systemd openssh
-  btrfs-progs networkmanager sudo polkit git github-cli
-  python python-yaml python-pip python-setuptools python-wheel hyprland kitty
-)
-REQUIRED_PACKAGES=(
-  base linux linux-firmware mkinitcpio systemd
-  btrfs-progs networkmanager sudo polkit git github-cli
-  python python-yaml python-pip python-setuptools python-wheel hyprland
+  btrfs-progs dosfstools networkmanager sudo polkit git github-cli
+  python python-yaml python-pip python-setuptools python-wheel
 )
 
 usage() {
@@ -47,10 +49,10 @@ Options:
   --target <mount>         Install mount point (default: /mnt).
   --user <name>            Primary user to create (default: arch).
   --hostname <name>        Machine hostname (default: ephemeros).
-  --bootloader <system>    systemd-boot | limine (default: systemd-boot).
+  --bootloader <system>    grub | systemd-boot | limine (default: grub).
   --blueprint <url|path>   Blueprint repo/dir providing base.yaml
                            (default: bundled blueprint-template/).
-  --preset <name>          Preset to cache as a snapshot (default: plain-hyprland).
+  --preset <name>          Preset to cache as a snapshot (default: casual).
   --auto-reset             Enable auto_reset=1 in @persist/.state/auto_reset.
   --unattended             No interactive prompts (no passwd prompts).
   --vm-serial              Install serial-getty@ttyS0 autologin + ttyS0 console (for VM tests).
@@ -125,8 +127,8 @@ done
 [[ "${DISK:0:5}" == "/dev/" ]] || fail "--disk must be a device path under /dev (got: $DISK)"
 
 case "$BOOTLOADER" in
-  systemd-boot|limine) ;;
-  *) fail "invalid --bootloader '$BOOTLOADER' (expected systemd-boot or limine)" ;;
+  grub|systemd-boot|limine) ;;
+  *) fail "invalid --bootloader '$BOOTLOADER' (expected grub, systemd-boot or limine)" ;;
 esac
 
 [[ -n "$TARGET" && "${TARGET:0:1}" == "/" ]] || fail "--target must be an absolute path"
@@ -224,6 +226,21 @@ done
 if [[ "$BOOTLOADER" == "limine" ]] && [[ ! " ${PACKAGES[*]} " == *" limine "* ]]; then
   PACKAGES+=(limine)
 fi
+if [[ "$BOOTLOADER" == "grub" ]]; then
+  for p in grub efibootmgr; do
+    [[ " ${PACKAGES[*]} " == *" $p "* ]] || PACKAGES+=("$p")
+  done
+fi
+
+# GRUB theme mode comes from the blueprint (grub_theme_mode:), preset-sync as
+# the v0.2.0 fallback. Read host-side so the dry-run plan prints it too.
+GRUB_THEME_MODE="preset-sync"
+if [[ -f "$BLUEPRINT_LOCAL/base.yaml" ]]; then
+  theme_mode="$(awk '/^grub_theme_mode:[[:space:]]*/ {print $2; exit}' "$BLUEPRINT_LOCAL/base.yaml" 2>/dev/null || true)"
+  case "$theme_mode" in
+    preset-sync|unified) GRUB_THEME_MODE="$theme_mode" ;;
+  esac
+fi
 
 say "bootstrapping '$SYSTEM_HOSTNAME' user=$USERNAME disk=$DISK bootloader=$BOOTLOADER preset=$PRESET"
 say "packages: ${PACKAGES[*]}"
@@ -299,6 +316,9 @@ chrun ln -sfn /opt/arch-ephemeros/.venv/bin/ephemeros-ctl /usr/local/bin/ephemer
 chrun ln -sfn /opt/arch-ephemeros/.venv/bin/ephemeros-ui /usr/local/bin/ephemeros-ui
 chrun install -Dm644 /opt/arch-ephemeros/system/polkit/org.ephemeros.ctl.policy /usr/share/polkit-1/actions/org.ephemeros.ctl.policy
 chrun install -Dm644 /opt/arch-ephemeros/system/desktop/ephemeros-ui.desktop /usr/share/applications/ephemeros-ui.desktop
+chrun install -Dm644 /opt/arch-ephemeros/system/xdg/ephemeros-tutorial.desktop /etc/xdg/autostart/ephemeros-tutorial.desktop
+chrun install -Dm644 /opt/arch-ephemeros/system/sddm/10-ephemeros.conf /etc/sddm.conf.d/10-ephemeros.conf
+chrun /usr/bin/sh -c "mkdir -p /boot/grub/themes/ephemeros-unified && cp -a /opt/arch-ephemeros/system/grub/themes/ephemeros-unified/. /boot/grub/themes/ephemeros-unified/ && chmod -R a+rX /boot/grub/themes/ephemeros-unified"
 chrun /usr/bin/sh -c 'for u in /opt/arch-ephemeros/system/systemd/*.service /opt/arch-ephemeros/system/systemd/*.timer; do [ "${u##*/}" = "ephemeros-initrd-reset.service" ] || install -Dm644 "$u" "/etc/systemd/system/${u##*/}"; done'
 
 # ------------------------------------------------------- mkinitcpio hook ----
@@ -317,11 +337,19 @@ if [[ "$BOOTLOADER" == "systemd-boot" ]]; then
   say "installing systemd-boot to the ESP"
   chrun bootctl --esp-path=/boot --no-variables install
   chrun /usr/bin/sh -c "mkdir -p /boot/loader && printf 'default ephemeros-live.conf\ntimeout 5\n' > /boot/loader/loader.conf"
-else
+elif [[ "$BOOTLOADER" == "limine" ]]; then
   say "installing limine to $DISK"
   chrun limine install --uefi "$DISK" "$ESP_PART"
   chrun limine install --bios "$DISK"
   chrun limine deploy --runtime-dir=/boot
+else
+  say "installing GRUB to the ESP (standard + removable fallback so OVMF without NVRAM boots too)"
+  chrun grub-install --target=x86_64-efi --efi-directory=/boot --bootloader-id=GRUB --no-nvram --removable
+  chrun /usr/bin/sh -c "mkdir -p /etc/default && { test -f /etc/default/grub || printf 'GRUB_DEFAULT=0\nGRUB_TIMEOUT=5\nGRUB_CMDLINE_LINUX_DEFAULT=\"quiet\"\n' > /etc/default/grub; }"
+  chrun /usr/bin/sh -c "grep -q '^GRUB_DISABLE_SUBMENU=' /etc/default/grub || echo 'GRUB_DISABLE_SUBMENU=y' >> /etc/default/grub"
+  chrun /usr/bin/sh -c "grep -q '^GRUB_DISABLE_OS_PROBER=' /etc/default/grub || echo 'GRUB_DISABLE_OS_PROBER=true' >> /etc/default/grub"
+  say "rendering the GRUB gfxmenu theme (mode=$GRUB_THEME_MODE preset=$PRESET)"
+  chrun /usr/local/bin/ephemeros-ctl bootloader theme --mode "$GRUB_THEME_MODE" --preset "$PRESET" --no-mkconfig
 fi
 
 # -------------------------------------------- persist state + blueprint -----
@@ -351,14 +379,29 @@ chrun /usr/local/bin/ephemeros-ctl bootloader sync --type "$BOOTLOADER" --root-u
 if (( VM_SERIAL )); then
   say "enabling ttyS0 serial console + autologin for VM testing"
   chrun /usr/bin/sh -c "mkdir -p /etc/systemd/system/serial-getty@ttyS0.service.d && printf '[Service]\nExecStart=\nExecStart=-/sbin/agetty --autologin root --keep-baud 115200,57600,38400,9600 %%I linux\n' > /etc/systemd/system/serial-getty@ttyS0.service.d/autologin.conf"
-  chrun /usr/bin/sh -c 'for f in /boot/loader/entries/ephemeros-*.conf; do [ -f "$f" ] && sed -i "s/^options /options console=ttyS0,115200 /" "$f"; done; if [ -f /boot/limine.conf ]; then sed -i "s/kernel_cmdline: /kernel_cmdline: console=ttyS0,115200 /" /boot/limine.conf; fi'
+  chrun /usr/bin/sh -c 'for f in /boot/loader/entries/ephemeros-*.conf; do [ -f "$f" ] && sed -i "s/^options /options console=ttyS0,115200 /" "$f"; done; if [ -f /boot/limine.conf ]; then sed -i "s/kernel_cmdline: /kernel_cmdline: console=ttyS0,115200 /" /boot/limine.conf; fi; if [ -f /boot/grub/ephemeros.cfg ]; then sed -i "s/^\([[:space:]]*linux \)/\1console=ttyS0,115200 /" /boot/grub/ephemeros.cfg; fi'
+  if [[ "$BOOTLOADER" == "grub" ]]; then
+    chrun /usr/bin/sh -c 'touch /etc/default/grub; grep -q "^GRUB_CMDLINE_LINUX_DEFAULT=" /etc/default/grub || echo "GRUB_CMDLINE_LINUX_DEFAULT=\"quiet\"" >> /etc/default/grub; sed -i "/^GRUB_CMDLINE_LINUX_DEFAULT=/ { /console=ttyS0,115200/! s/\"\([^\"]*\)\"/\"\1 console=ttyS0,115200\"/ }" /etc/default/grub'
+    chrun grub-mkconfig -o /boot/grub/grub.cfg
+  fi
 fi
 chrun systemctl daemon-reload
 chrun systemctl enable persist.mount NetworkManager.service
 chrun /usr/bin/sh -c 'for u in /etc/systemd/system/*.mount; do [ -f "$u" ] && grep -q "Managed by arch-ephemeros" "$u" && systemctl enable "${u##*/}"; done'
 chrun systemctl enable ephemeros-persist-prepare.service ephemeros-session-reset.service
 chrun systemctl enable ephemeros-updater.timer
-chrun systemctl set-default multi-user.target
+if (( DRY_RUN )); then
+  say "planned: enable sddm.service + graphical.target when /usr/bin/sddm exists, else stay on multi-user.target"
+  chrun systemctl enable sddm.service
+  chrun systemctl set-default graphical.target
+elif [[ -x "$TARGET/usr/bin/sddm" ]]; then
+  say "enabling sddm.service + graphical.target (serial-getty@ttyS0 coexists cleanly)"
+  chrun systemctl enable sddm.service
+  chrun systemctl set-default graphical.target
+else
+  say "sddm not installed in the target; keeping multi-user.target"
+  chrun systemctl set-default multi-user.target
+fi
 
 # --------------------------------------------------------------- snapshots --
 

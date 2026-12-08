@@ -338,5 +338,76 @@ class ExtractHelperTests(unittest.TestCase):
             drv.extract_kernel_from_iso(Path("/nonexistent/arch.iso"), Path("/tmp/eph-x"))
 
 
+class FullE2EFlowContractTests(unittest.TestCase):
+    """Source-level contract for the v0.2.0 e2e flow (no VM is booted here).
+
+    The installed-disk phases must drive GRUB + SDDM + tutorial autostart,
+    exercise casual preset variant switching and prove the tutorial opt-out
+    survives Btrfs resets scheduled via the (existing) ``work`` preset.
+    """
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.driver_text = DRIVER.read_text(encoding="utf-8")
+
+    def test_install_phase_uses_grub_and_casual(self) -> None:
+        for expected in (
+            "--bootloader grub",
+            "--preset casual",
+            "--vm-serial",
+            "--unattended",
+        ):
+            self.assertIn(expected, self.driver_text)
+
+    def test_boot_and_desktop_layout_probes(self) -> None:
+        for expected in (
+            "test -f /boot/grub/grub.cfg",
+            "test -f /boot/grub/ephemeros.cfg",
+            "test -e /etc/grub.d/42_ephemeros",
+            "test -f /etc/sddm.conf.d/10-ephemeros.conf",
+            "test -f /etc/xdg/autostart/ephemeros-tutorial.desktop",
+        ):
+            self.assertIn(expected, self.driver_text)
+
+    def test_dotfile_variant_switching_and_reset(self) -> None:
+        self.assertIn("dots apply --preset casual --variant lucid", self.driver_text)
+        self.assertIn("dots apply --preset casual --variant niri", self.driver_text)
+        self.assertIn("dots reset --no-reload", self.driver_text)
+
+    def test_tutorial_opt_out_persistence_flow(self) -> None:
+        for expected in (
+            "ephemeros-ctl --json tutorial status",
+            "ephemeros-ctl tutorial disable",
+            "/persist/.state/tutorial_disabled",
+            "ephemeros-ctl schedule-reset preset:work",
+            "cat /persist/.state/active_baseline",
+            "ephemeros-ctl persist prepare",
+            ".config",
+        ):
+            self.assertIn(expected, self.driver_text)
+
+    def test_removed_dev_work_preset_not_referenced(self) -> None:
+        self.assertNotIn("dev-work", self.driver_text)
+
+    def test_cli_surface_is_backwards_compatible(self) -> None:
+        for flag in (
+            "--self-check",
+            "--mode",
+            "--iso",
+            "--disk",
+            "--repo-root",
+            "--ovmf-code",
+            "--ovmf-vars-template",
+            "--memory",
+            "--cpus",
+            "--no-kvm",
+            "--direct-kernel",
+            "--keep-artifacts",
+        ):
+            self.assertIn(flag, self.driver_text)
+        self.assertTrue(callable(drv.run_iso_smoke))
+        self.assertTrue(callable(drv.run_full_e2e))
+
+
 if __name__ == "__main__":
     unittest.main()

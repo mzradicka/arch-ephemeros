@@ -2,10 +2,10 @@
 ## ArchISO profile metadata for arch-ephemeros (consumed by mkarchiso).
 
 iso_name="arch-ephemeros"
-iso_label="EPHEMEROS_010"
+iso_label="EPHEMEROS_020"
 iso_publisher="arch-ephemeros"
 iso_application="Arch Ephemeros Live & Installer ISO"
-iso_version="0.1.0"
+iso_version="0.2.0"
 install_dir="arch"
 buildmodes=('iso')
 bootmodes=('bios.syslinux.mbr' 'bios.syslinux.eltorito'

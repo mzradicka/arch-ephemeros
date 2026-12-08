@@ -18,5 +18,8 @@ python-yaml
 python-pip
 syslinux
 edk2-shell
+grub
+efibootmgr
 # systemd-boot is provided by the systemd package (bootctl); present in releng.
+# grub + efibootmgr give the live installer GRUB tooling for offline installs.
 systemd

@@ -638,16 +638,23 @@ def run_full_e2e(
     Steps (all inside a real QEMU/OVMF guest):
 
     1. Boot the Arch ISO with a 16G sparse disk and the repo 9p share.
-    2. Run ``bootstrap.sh --disk /dev/vda --unattended`` from ``/mnt_repo`` and
-       wire ``serial-getty@ttyS0`` root autologin for post-boot checks.
-    3. Reboot onto the installed disk (UEFI/OVMF).
-    4. Verify ``@live-root`` / ``@live-home`` / ``@persist`` are mounted and the
-       bootloader preset entries exist.
+    2. Run ``bootstrap.sh --disk /dev/vda --bootloader grub --preset casual
+       --unattended`` from ``/mnt_repo`` and wire ``serial-getty@ttyS0`` root
+       autologin for post-boot checks.
+    3. Reboot onto the installed disk (UEFI/OVMF; GRUB ships both the standard
+       and the removable ``EFI/BOOT/BOOTX64.EFI`` path, so it boots without
+       preserved NVRAM).
+    4. Verify ``@live-root`` / ``@live-home`` / ``@persist`` are mounted, the
+       GRUB layout exists (``grub.cfg`` + ``ephemeros.cfg`` + ``42_ephemeros``)
+       and the SDDM / tutorial-autostart drop-ins landed.
     5. Seed ephemeral files, a persistent project and a NetworkManager profile.
-    6. Live dotfile switch + reset with ``ephemeros-ctl dots apply/reset``.
+    6. Live dotfile switch across preset variants with ``ephemeros-ctl dots
+       apply --preset casual --variant ...`` + ``dots reset``, then disable the
+       first-boot tutorial (``tutorial disable`` -> ``@persist`` marker).
     7. Schedule a ``golden`` Btrfs reset, reboot, assert the ephemeral files are
-       GONE while the persistent ones SURVIVED.
-    8. Schedule ``preset:dev-work``, reboot, assert ``active_baseline`` matches.
+       GONE while the persistent ones (incl. the tutorial opt-out) SURVIVED.
+    8. Schedule ``preset:work``, reboot, assert ``active_baseline`` matches, the
+       tutorial is STILL disabled and ``~/.config`` ownership survived too.
     """
 
     disk_path = Path(disk_path)
@@ -764,7 +771,8 @@ def _phase_install(**ctx: object) -> None:
             "bash /mnt_repo/scripts/bootstrap.sh "
             "--disk /dev/vda "
             f"--user {username} "
-            "--bootloader systemd-boot "
+            "--bootloader grub "
+            "--preset casual "
             "--vm-serial "
             "--unattended"
         )
@@ -819,10 +827,22 @@ def _phase_installed_disk(**ctx: object) -> None:
             if "MOUNTED" not in probe.stdout and subvol not in mounts.stdout:
                 # @live-root is the / mount; verify by the top-level listing too.
                 _must(term, "btrfs subvolume list /", on_fail="btrfs not readable on installed root")
-        _must(term, "ls /boot/loader/entries/ephemeros-live.conf",
-              on_fail="live boot entry missing after install")
-        _must(term, "ls /boot/loader/entries/ | grep -q 'ephemeros-'",
-              on_fail="no ephemeros boot entries generated")
+        if term.run_cmd("test -d /boot/grub").ok:
+            _must(term, "test -f /boot/grub/grub.cfg",
+                  on_fail="grub.cfg missing after install")
+            _must(term, "test -f /boot/grub/ephemeros.cfg",
+                  on_fail="ephemeros.cfg GRUB fragment missing after install")
+            _must(term, "test -e /etc/grub.d/42_ephemeros",
+                  on_fail="42_ephemeros grub.d snippet missing after install")
+        else:  # legacy systemd-boot / limine disks still pass this phase too.
+            _must(term, "ls /boot/loader/entries/ephemeros-live.conf",
+                  on_fail="live boot entry missing after install")
+            _must(term, "ls /boot/loader/entries/ | grep -q 'ephemeros-'",
+                  on_fail="no ephemeros boot entries generated")
+        _must(term, "test -f /etc/sddm.conf.d/10-ephemeros.conf",
+              on_fail="SDDM drop-in /etc/sddm.conf.d/10-ephemeros.conf missing")
+        _must(term, "test -f /etc/xdg/autostart/ephemeros-tutorial.desktop",
+              on_fail="tutorial autostart entry /etc/xdg/autostart/ephemeros-tutorial.desktop missing")
 
         # -- phase 5: seed files -------------------------------------------
         _must(term, "mkdir -p /persist/projects /persist/.state", on_fail="persist dirs")
@@ -837,16 +857,33 @@ def _phase_installed_disk(**ctx: object) -> None:
             on_fail="write NM connection",
         )
 
-        # -- phase 6: live dotfile switch + reset (no reboot) --------------
-        apply = term.run_cmd(f"ephemeros-ctl --home-dir {home} dots apply --preset dev-work --no-reload")
+        # -- phase 6: live dotfile variant switch + reset (no reboot) -------
+        apply = term.run_cmd(
+            f"ephemeros-ctl --home-dir {home} dots apply --preset casual --variant lucid --no-reload"
+        )
         if not apply.ok:
-            raise HarnessError(f"dots apply failed (rc={apply.returncode}): {apply.stdout}")
+            raise HarnessError(
+                f"dots apply (casual/lucid) failed (rc={apply.returncode}): {apply.stdout}"
+            )
         link_probe = term.run_cmd(
             f"test -L {home}/.config/kitty/kitty.conf && echo LINKED || echo ABSENT"
         )
-        print(f"vm-e2e[dots]: after apply link -> {link_probe.stdout.strip()}", flush=True)
+        print(f"vm-e2e[dots]: casual/lucid kitty link -> {link_probe.stdout.strip()}", flush=True)
         if "LINKED" not in link_probe.stdout:
             raise HarnessError("dots apply did not create the expected kitty.conf symlink")
+        switch = term.run_cmd(
+            f"ephemeros-ctl --home-dir {home} dots apply --preset casual --variant niri --no-reload"
+        )
+        if not switch.ok:
+            raise HarnessError(
+                f"dots variant switch (casual/niri) failed (rc={switch.returncode}): {switch.stdout}"
+            )
+        niri_probe = term.run_cmd(
+            f"test -L {home}/.config/niri/config.kdl && echo LINKED || echo ABSENT"
+        )
+        print(f"vm-e2e[dots]: casual/niri config.kdl link -> {niri_probe.stdout.strip()}", flush=True)
+        if "LINKED" not in niri_probe.stdout:
+            raise HarnessError("dots variant switch did not create the expected niri config.kdl symlink")
         reset = term.run_cmd(f"ephemeros-ctl --home-dir {home} dots reset --no-reload")
         if not reset.ok:
             print(f"vm-e2e[dots]: reset rc={reset.returncode}: {reset.stdout}", flush=True)
@@ -856,6 +893,20 @@ def _phase_installed_disk(**ctx: object) -> None:
         print(f"vm-e2e[dots]: after reset link -> {absent.stdout.strip()}", flush=True)
         if "REMOVED" not in absent.stdout:
             raise HarnessError("dots reset did not remove the managed symlink cleanly")
+
+        # -- phase 6b: tutorial opt-out is recorded in @persist -------------
+        tut_initial = term.run_cmd("ephemeros-ctl --json tutorial status")
+        if not tut_initial.ok or '"disabled": false' not in tut_initial.stdout:
+            raise HarnessError(
+                "tutorial should be enabled after install "
+                f"(rc={tut_initial.returncode}, out={tut_initial.stdout!r})"
+            )
+        _must(term, "ephemeros-ctl tutorial disable", on_fail="tutorial disable failed")
+        _must(
+            term,
+            "test \"$(cat /persist/.state/tutorial_disabled)\" = 1",
+            on_fail="tutorial_disabled marker not written to @persist",
+        )
 
         # -- phase 7: golden Btrfs reset across a reboot -------------------
         _must(term, "ephemeros-ctl schedule-reset golden", on_fail="schedule-reset golden failed")
@@ -876,20 +927,63 @@ def _phase_installed_disk(**ctx: object) -> None:
         if not survived.ok:
             raise HarnessError("persistent files were lost during the golden reset")
         print("vm-e2e[golden-reset]: ephemeral gone, persistent survived", flush=True)
+        tut_after = term.run_cmd("test -f /persist/.state/tutorial_disabled")
+        if not tut_after.ok:
+            raise HarnessError(
+                "tutorial opt-out did NOT survive the @golden-root reset (@persist marker lost)"
+            )
+        print("vm-e2e[tutorial]: opt-out survived the golden reset", flush=True)
 
         # -- phase 8: preset reset handshake -------------------------------
-        _must(term, "ephemeros-ctl schedule-reset preset:dev-work",
-              on_fail="schedule-reset preset:dev-work failed")
+        _must(term, "ephemeros-ctl schedule-reset preset:work",
+              on_fail="schedule-reset preset:work failed")
         reboot(term)
 
     with open_guest() as term:
         term.wait_ready(timeout=boot_timeout)
         baseline = term.run_cmd("cat /persist/.state/active_baseline")
-        if not baseline.ok or "preset:dev-work" not in baseline.stdout:
+        if not baseline.ok or "preset:work" not in baseline.stdout:
             raise HarnessError(
-                f"active_baseline is not 'preset:dev-work' after reset (got {baseline.stdout!r})"
+                f"active_baseline is not 'preset:work' after reset (got {baseline.stdout!r})"
             )
         print(f"vm-e2e[preset-reset]: active_baseline={baseline.stdout.strip()}", flush=True)
+
+        tut_final = term.run_cmd("ephemeros-ctl --json tutorial status")
+        if not tut_final.ok or '"disabled": true' not in tut_final.stdout:
+            raise HarnessError(
+                "tutorial status must still report disabled after the preset:work "
+                f"reset (rc={tut_final.returncode}, out={tut_final.stdout!r})"
+            )
+        survived = term.run_cmd(
+            "test -f /persist/projects/keep.txt "
+            "&& test -f /persist/.state/tutorial_disabled "
+            "&& test -f /etc/NetworkManager/system-connections/vm-wifi.nmconnection"
+        )
+        if not survived.ok:
+            raise HarnessError("persistent files were lost during the preset:work reset")
+
+        # ~/.config must come back owned by the user with sane permissions.
+        _must(term, "ephemeros-ctl persist prepare",
+              on_fail="persist prepare failed after the preset reset")
+        cfg_probe = term.run_cmd(f"stat -c '%U:%G:%a' {home}/.config")
+        if not cfg_probe.ok:
+            raise HarnessError(f"{home}/.config missing after the preset:work reset")
+        parts = cfg_probe.stdout.strip().splitlines()[-1].split(":")
+        if (
+            len(parts) != 3
+            or parts[0] != username
+            or parts[1] != username
+            or not parts[2].isdigit()
+            or int(parts[2], 8) & 0o700 != 0o700
+        ):
+            raise HarnessError(
+                f"{home}/.config ownership/permissions are wrong after the preset "
+                f"reset (got {cfg_probe.stdout.strip()!r}, want {username}:{username} owner-rwx)"
+            )
+        print(
+            f"vm-e2e[preset-reset]: {home}/.config is {':'.join(parts)}, tutorial still disabled",
+            flush=True,
+        )
 
 
 # --------------------------------------------------------------------------
