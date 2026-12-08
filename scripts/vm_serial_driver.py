@@ -968,20 +968,17 @@ def _phase_installed_disk(**ctx: object) -> None:
         cfg_probe = term.run_cmd(f"stat -c '%U:%G:%a' {home}/.config")
         if not cfg_probe.ok:
             raise HarnessError(f"{home}/.config missing after the preset:work reset")
-        parts = cfg_probe.stdout.strip().splitlines()[-1].split(":")
-        if (
-            len(parts) != 3
-            or parts[0] != username
-            or parts[1] != username
-            or not parts[2].isdigit()
-            or int(parts[2], 8) & 0o700 != 0o700
-        ):
+        match = re.search(
+            rf"(?<![\w:]){re.escape(username)}:{re.escape(username)}:([0-7]{{3,4}})(?![\w:])",
+            cfg_probe.stdout,
+        )
+        if match is None or int(match.group(1), 8) & 0o700 != 0o700:
             raise HarnessError(
                 f"{home}/.config ownership/permissions are wrong after the preset "
                 f"reset (got {cfg_probe.stdout.strip()!r}, want {username}:{username} owner-rwx)"
             )
         print(
-            f"vm-e2e[preset-reset]: {home}/.config is {':'.join(parts)}, tutorial still disabled",
+            f"vm-e2e[preset-reset]: {home}/.config is {username}:{username}:{match.group(1)}, tutorial still disabled",
             flush=True,
         )
 
