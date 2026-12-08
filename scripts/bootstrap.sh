@@ -256,10 +256,30 @@ if [[ -f "$BLUEPRINT_LOCAL/base.yaml" ]]; then
 fi
 
 PRESET_PACKAGES=()
+PRESET_VARIANT=""
 if (( ! SKIP_PRESET_PACKAGES )) && [[ -f "$BLUEPRINT_LOCAL/presets/$PRESET/preset.yaml" ]]; then
   while IFS= read -r pkg; do
     [[ -n "$pkg" ]] && PRESET_PACKAGES+=("$pkg")
   done < <(collect_packages "$BLUEPRINT_LOCAL/presets/$PRESET/preset.yaml")
+  if command -v python3 >/dev/null 2>&1; then
+    PRESET_VARIANT="$(python3 - "$BLUEPRINT_LOCAL/presets/$PRESET/preset.yaml" <<'PY' 2>/dev/null || true
+import sys
+try:
+    import yaml
+    data = yaml.safe_load(open(sys.argv[1], encoding="utf-8")) or {}
+except Exception:
+    sys.exit(0)
+variants = data.get("shell_variants") or {}
+if isinstance(variants, dict) and variants:
+    default_sess = data.get("default_session") or ""
+    for vname, vspec in variants.items():
+        if isinstance(vspec, dict) and vspec.get("session") == default_sess:
+            print(vname)
+            sys.exit(0)
+    print(next(iter(variants)))
+PY
+)"
+  fi
 fi
 
 say "bootstrapping '$SYSTEM_HOSTNAME' user=$USERNAME disk=$DISK bootloader=$BOOTLOADER preset=$PRESET sddm_theme=$SDDM_THEME"
@@ -406,10 +426,12 @@ chrun /usr/local/bin/ephemeros-ctl persist sync --root-uuid "$ROOT_UUID"
 chrun /usr/local/bin/ephemeros-ctl bootloader sync --type "$BOOTLOADER" --root-uuid "$ROOT_UUID"
 say "installing SDDM theme '$SDDM_THEME' into @golden-root"
 if (( DRY_RUN )); then
-  chrun /usr/local/bin/ephemeros-ctl sddm install "$SDDM_THEME" --activate
+  chrun /usr/local/bin/ephemeros-ctl sddm install "$SDDM_THEME"
+  chrun /usr/local/bin/ephemeros-ctl sddm switch "$SDDM_THEME"
 else
-  chrun /usr/local/bin/ephemeros-ctl sddm install "$SDDM_THEME" --activate ||
-    chrun /usr/local/bin/ephemeros-ctl sddm install "$SDDM_THEME" --activate --offline
+  chrun /usr/local/bin/ephemeros-ctl sddm install "$SDDM_THEME" ||
+    chrun /usr/local/bin/ephemeros-ctl sddm install "$SDDM_THEME" --offline
+  chrun /usr/local/bin/ephemeros-ctl sddm switch "$SDDM_THEME"
 fi
 if (( VM_SERIAL )); then
   say "enabling ttyS0 serial console + autologin for VM testing"
@@ -473,12 +495,14 @@ if (( ! SKIP_PRESET_PACKAGES )); then
   if (( ${#PRESET_PACKAGES[@]} > 0 )); then
     chrun pacman -S --needed --noconfirm "${PRESET_PACKAGES[@]}"
   fi
+  DOTS_ARGS=(--home-dir "/home/$USERNAME" dots apply --preset "$PRESET" --no-reload)
+  [[ -n "$PRESET_VARIANT" ]] && DOTS_ARGS+=(--variant "$PRESET_VARIANT")
   if (( DRY_RUN )); then
-    chrun /usr/local/bin/ephemeros-ctl --home-dir "/home/$USERNAME" dots apply --preset "$PRESET" --no-reload
+    chrun /usr/local/bin/ephemeros-ctl "${DOTS_ARGS[@]}"
     chrun chown -R "$USERNAME:$USERNAME" "/home/$USERNAME"
     echo "bootstrap: [dry-run] refresh @presets/$PRESET-root and @presets/$PRESET-home from @live-*"
   else
-    chrun /usr/local/bin/ephemeros-ctl --home-dir "/home/$USERNAME" dots apply --preset "$PRESET" --no-reload || true
+    chrun /usr/local/bin/ephemeros-ctl "${DOTS_ARGS[@]}"
     chrun /usr/local/bin/ephemeros-ctl persist prepare
     chrun chown -R "$USERNAME:$USERNAME" "/home/$USERNAME"
     printf 'preset:%s\n' "$PRESET" > "$TARGET/persist/.state/active_baseline"
