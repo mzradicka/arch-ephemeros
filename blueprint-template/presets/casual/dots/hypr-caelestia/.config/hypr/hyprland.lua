@@ -14,7 +14,7 @@ hl.env("HYPRCURSOR_SIZE", "24")
 
 hl.on("hyprland.start", function ()
     hl.exec_cmd("caelestia-shell")
-    hl.exec_cmd("if [ -f /usr/share/backgrounds/ephemeros-wallpaper.jpg ] && command -v swww-daemon >/dev/null 2>&1; then swww-daemon & sleep 0.5; swww img /usr/share/backgrounds/ephemeros-wallpaper.jpg --transition-type none; fi")
+    hl.exec_cmd("wp=/usr/share/backgrounds/ephemeros-wallpaper.png; [ -f \"$wp\" ] || wp=/usr/share/backgrounds/ephemeros-wallpaper.jpg; wb=awww; wbd=awww-daemon; command -v awww >/dev/null 2>&1 || { wb=swww; wbd=swww-daemon; }; if [ -f \"$wp\" ] && command -v \"$wbd\" >/dev/null 2>&1; then \"$wbd\" & sleep 0.5; \"$wb\" img \"$wp\" --transition-type none; fi")
     hl.exec_cmd("dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP")
     hl.exec_cmd("systemctl --user start hyprpolkitagent")
     hl.exec_cmd("/usr/local/bin/ephemeros-ui --tutorial-autostart")

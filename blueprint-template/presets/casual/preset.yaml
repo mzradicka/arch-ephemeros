@@ -10,8 +10,7 @@ packages:
     - fuzzel
     - swaync
     - kitty
-    - swww
-    - wlogout
+    - awww
     - xdg-desktop-portal-hyprland
     - xdg-desktop-portal-gnome
     - hyprpolkitagent
@@ -20,6 +19,7 @@ packages:
   aur:
     - quickshell-git
     - caelestia-cli
+    - wlogout
   flatpak: []
 
 dot_packages:

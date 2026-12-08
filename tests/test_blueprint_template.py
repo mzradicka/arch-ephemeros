@@ -366,10 +366,10 @@ class PresetConfigTests(unittest.TestCase):
         self.assertEqual(cfg.name, "casual")
         self.assertEqual(cfg.default_session, "hyprland")
         self.assertEqual(cfg.sessions, ["hyprland", "niri"])
-        for package in ("hyprland", "niri", "waybar", "fuzzel", "swaync", "kitty", "swww", "wlogout"):
+        for package in ("hyprland", "niri", "waybar", "fuzzel", "swaync", "kitty", "awww"):
             with self.subTest(package=package):
                 self.assertIn(package, cfg.packages.pacman)
-        self.assertEqual(sorted(cfg.packages.aur), ["caelestia-cli", "quickshell-git"])
+        self.assertEqual(sorted(cfg.packages.aur), ["caelestia-cli", "quickshell-git", "wlogout"])
         self.assertEqual(set(cfg.shell_variants), set(CASUAL_VARIANTS))
         self.assertEqual(list(cfg.shell_variants)[0], "ephemeros-dots")
         self.assertEqual(cfg.shell_variants["ephemeros-dots"].session, "hyprland")

@@ -458,6 +458,7 @@ if (( DRY_RUN )) || [[ -f "$TARGET/opt/ephemeros-dots/pyproject.toml" ]]; then
   chrun /opt/ephemeros-dots/.venv/bin/pip install --no-build-isolation --no-deps /opt/ephemeros-dots
   chrun ln -sfn /opt/ephemeros-dots/.venv/bin/ephemeros-dotsctl /usr/local/bin/ephemeros-dotsctl
   chrun ln -sfn /opt/ephemeros-dots/.venv/bin/ephemeros-dots-settings /usr/local/bin/ephemeros-dots-settings
+  chrun /usr/bin/sh -c '[ -f /opt/ephemeros-dots/system/desktop/ephemeros-dots-settings.desktop ] && install -Dm644 /opt/ephemeros-dots/system/desktop/ephemeros-dots-settings.desktop /usr/share/applications/ephemeros-dots-settings.desktop || true'
 fi
 
 # ------------------------------------------------------- mkinitcpio hook ----
@@ -610,6 +611,10 @@ if (( ! DRY_RUN )); then
       btrfs subvolume snapshot "$src_home" "$TOP_AUX/@presets/${pname}-home"
     fi
   done
+  if [[ ! -d "$TOP_AUX/@presets/focus-niri-root" && -d "$TOP_AUX/@presets/work-root" ]]; then
+    btrfs subvolume snapshot "$TOP_AUX/@presets/work-root" "$TOP_AUX/@presets/focus-niri-root"
+    btrfs subvolume snapshot "$TOP_AUX/@presets/work-home" "$TOP_AUX/@presets/focus-niri-home"
+  fi
 else
   say "dry-run: @presets/focus-niri-{root,home} are CoW-aliased from @presets/work-{root,home}"
 fi
