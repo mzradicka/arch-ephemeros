@@ -455,6 +455,7 @@ class SystemAssetTests(unittest.TestCase):
         self.assertEqual(text.count("{"), text.count("}"))
         self.assertGreater(text.count("{"), 2)
         self.assertIn(f'desktop-color: "{themes.GRUB_PRESET_PALETTES["unified"].background}"', text)
+        self.assertIn(f'selected_item_color = "{themes.GRUB_PRESET_PALETTES["unified"].accent}"', text)
         for line in text.splitlines():
             if not line.lstrip().startswith("#"):
                 self.assertNotIn(";", line)

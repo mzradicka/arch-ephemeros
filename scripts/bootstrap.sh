@@ -396,8 +396,31 @@ else
   chrun /usr/bin/sh -c 'if grep -q "^GRUB_DEFAULT=" /etc/default/grub; then sed -i "s|^GRUB_DEFAULT=.*|GRUB_DEFAULT=\"Arch Ephemeros (live, ephemeral)\"|" /etc/default/grub; else echo "GRUB_DEFAULT=\"Arch Ephemeros (live, ephemeral)\"" >> /etc/default/grub; fi'
   chrun /usr/bin/sh -c "grep -q '^GRUB_DISABLE_SUBMENU=' /etc/default/grub || echo 'GRUB_DISABLE_SUBMENU=y' >> /etc/default/grub"
   chrun /usr/bin/sh -c "grep -q '^GRUB_DISABLE_OS_PROBER=' /etc/default/grub || echo 'GRUB_DISABLE_OS_PROBER=true' >> /etc/default/grub"
+  chrun /usr/bin/sh -c 'for g in 10_linux 20_linux_xen 30_os-prober 30_uefi-firmware 31_efi_bootnext; do [ -e "/etc/grub.d/$g" ] && chmod -x "/etc/grub.d/$g"; done'
   say "rendering the GRUB gfxmenu theme (mode=$GRUB_THEME_MODE preset=$PRESET)"
   chrun /usr/local/bin/ephemeros-ctl bootloader theme --mode "$GRUB_THEME_MODE" --preset "$PRESET" --no-mkconfig
+  say "installing anime GRUB theme assets (xandemon/anime-grub-theme) and wallpaper"
+  if (( DRY_RUN )); then
+    echo "bootstrap: [dry-run] clone https://github.com/xandemon/anime-grub-theme.git -> /boot/grub/themes/ephemeros-anime"
+  else
+    chrun /usr/bin/sh -c '
+      if git clone --depth 1 https://github.com/xandemon/anime-grub-theme.git /opt/arch-ephemeros/themes/anime-grub-theme >/dev/null 2>&1; then
+        mkdir -p /boot/grub/themes/ephemeros-anime /usr/share/backgrounds
+        cp -r /opt/arch-ephemeros/themes/anime-grub-theme/base/. /boot/grub/themes/ephemeros-anime/
+        cp /opt/arch-ephemeros/themes/anime-grub-theme/variants/gojo-satoru.jpeg /boot/grub/themes/ephemeros-anime/image.jpg
+        if [ -f /opt/arch-ephemeros/themes/anime-grub-theme/variants/rem.jpg ]; then
+          cp /opt/arch-ephemeros/themes/anime-grub-theme/variants/rem.jpg /usr/share/backgrounds/ephemeros-wallpaper.jpg
+        else
+          cp /opt/arch-ephemeros/themes/anime-grub-theme/variants/gojo-satoru.jpeg /usr/share/backgrounds/ephemeros-wallpaper.jpg
+        fi
+        if grep -q "^GRUB_THEME=" /etc/default/grub; then
+          sed -i "s|^GRUB_THEME=.*|GRUB_THEME=\"/boot/grub/themes/ephemeros-anime/theme.txt\"|" /etc/default/grub
+        else
+          echo "GRUB_THEME=\"/boot/grub/themes/ephemeros-anime/theme.txt\"" >> /etc/default/grub
+        fi
+      fi
+    '
+  fi
 fi
 
 # -------------------------------------------- persist state + blueprint -----
@@ -424,14 +447,22 @@ FSTAB"
 
 chrun /usr/local/bin/ephemeros-ctl persist sync --root-uuid "$ROOT_UUID"
 chrun /usr/local/bin/ephemeros-ctl bootloader sync --type "$BOOTLOADER" --root-uuid "$ROOT_UUID"
-say "installing SDDM theme '$SDDM_THEME' into @golden-root"
+say "installing SDDM anime/styled themes (astronaut, qylock, silent; active=$SDDM_THEME)"
 if (( DRY_RUN )); then
-  chrun /usr/local/bin/ephemeros-ctl sddm install "$SDDM_THEME"
+  for sddm_t in astronaut qylock silent; do
+    chrun /usr/local/bin/ephemeros-ctl sddm install "$sddm_t"
+  done
   chrun /usr/local/bin/ephemeros-ctl sddm switch "$SDDM_THEME"
+  echo "bootstrap: [dry-run] cache upstream lucid/caelestia repos -> /persist/blueprint/.upstream/"
 else
-  chrun /usr/local/bin/ephemeros-ctl sddm install "$SDDM_THEME" ||
-    chrun /usr/local/bin/ephemeros-ctl sddm install "$SDDM_THEME" --offline
+  for sddm_t in astronaut qylock silent; do
+    chrun /usr/local/bin/ephemeros-ctl sddm install "$sddm_t" ||
+      chrun /usr/local/bin/ephemeros-ctl sddm install "$sddm_t" --offline
+  done
   chrun /usr/local/bin/ephemeros-ctl sddm switch "$SDDM_THEME"
+  mkdir -p "$TARGET/persist/blueprint/.upstream"
+  git clone --depth 1 https://github.com/Sn3akyy1/lucid.git "$TARGET/persist/blueprint/.upstream/lucid" >/dev/null 2>&1 || true
+  git clone --depth 1 https://github.com/caelestia-dots/shell.git "$TARGET/persist/blueprint/.upstream/caelestia" >/dev/null 2>&1 || true
 fi
 if (( VM_SERIAL )); then
   say "enabling ttyS0 serial console + autologin for VM testing"
@@ -495,13 +526,17 @@ if (( ! SKIP_PRESET_PACKAGES )); then
   if (( ${#PRESET_PACKAGES[@]} > 0 )); then
     chrun pacman -S --needed --noconfirm "${PRESET_PACKAGES[@]}"
   fi
-  DOTS_ARGS=(--home-dir "/home/$USERNAME" dots apply --preset "$PRESET" --no-reload)
+  DOTS_ARGS=(--home-dir "/home/$USERNAME" --state-dir "/home/$USERNAME/.local/state/ephemeros" dots apply --preset "$PRESET" --no-reload)
   [[ -n "$PRESET_VARIANT" ]] && DOTS_ARGS+=(--variant "$PRESET_VARIANT")
   if (( DRY_RUN )); then
     chrun /usr/local/bin/ephemeros-ctl "${DOTS_ARGS[@]}"
     chrun chown -R "$USERNAME:$USERNAME" "/home/$USERNAME"
     echo "bootstrap: [dry-run] refresh @presets/$PRESET-root and @presets/$PRESET-home from @live-*"
   else
+    chrun /usr/bin/sh -c '[ -x /usr/bin/uwsm ] || rm -f /usr/share/wayland-sessions/hyprland-uwsm.desktop'
+    if [[ -f "$TARGET/persist/blueprint/presets/casual/dots/niri/.config/niri/config.kdl" ]]; then
+      chrun /usr/bin/sh -c 'mkdir -p /etc/niri && install -m644 /persist/blueprint/presets/casual/dots/niri/.config/niri/config.kdl /etc/niri/config.kdl'
+    fi
     chrun /usr/local/bin/ephemeros-ctl "${DOTS_ARGS[@]}"
     chrun /usr/local/bin/ephemeros-ctl persist prepare
     chrun chown -R "$USERNAME:$USERNAME" "/home/$USERNAME"

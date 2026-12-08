@@ -539,8 +539,11 @@ terminal-font: "Fixed 16"
     left = 8%
     top = 6%
     width = 84%
+    height = 44
 
     + label {{
+        width = 100%
+        height = 100%
         text = "Arch Ephemeros"
         color = "{palette.accent}"
         align = "left"
@@ -549,25 +552,29 @@ terminal-font: "Fixed 16"
 
 + boot_menu {{
     left = 8%
-    top = 20%
+    top = 18%
     width = 84%
-    height = 58%
-    item_spacing = 6
-    item_height = 32
-    item_padding = 8
+    height = 60%
+    item_spacing = 8
+    item_height = 36
+    item_padding = 10
     item_color = "{palette.foreground}"
-    selected_item_color = "{palette.selected_foreground}"
+    selected_item_color = "{palette.accent}"
 }}
 
 + hbox {{
     left = 8%
     top = 84%
     width = 84%
+    height = 40
 
     + label {{
         id = "__timeout__"
+        width = 100%
+        height = 100%
         text = "@TIMEOUT_NOTIFICATION_LONG@"
-        color = "{palette.foreground}"
+        color = "{palette.accent}"
+        align = "center"
     }}
 }}
 """
@@ -579,7 +586,7 @@ def _render_grub_theme_cfg(mode: str, theme_name: str, theme_txt: Path) -> str:
         f"# mode={mode} theme={theme_name}\n"
         "# GRUB_THEME in the sysconfig file remains authoritative; this\n"
         "# fragment only applies the theme when grub-mkconfig has not run.\n"
-        "if [ -s ${prefix}/themes/ephemeros/theme.txt ]; then\n"
+        "if [ -z \"${theme}\" -a -s ${prefix}/themes/ephemeros/theme.txt ]; then\n"
         "    set theme=${prefix}/themes/ephemeros/theme.txt\n"
         "    export theme\n"
         "fi\n"

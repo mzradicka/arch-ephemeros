@@ -48,6 +48,7 @@ layout {
 spawn-at-startup "waybar"
 spawn-at-startup "swaync"
 spawn-at-startup "swww-daemon"
+spawn-at-startup "sh" "-c" "if [ -f /usr/share/backgrounds/ephemeros-wallpaper.jpg ]; then for _ in 1 2 3 4 5; do swww query >/dev/null 2>&1 && break; sleep 0.3; done; swww img /usr/share/backgrounds/ephemeros-wallpaper.jpg --transition-type none; fi"
 spawn-at-startup "dbus-update-activation-environment" "--systemd" "WAYLAND_DISPLAY" "XDG_CURRENT_DESKTOP"
 spawn-at-startup "systemctl" "--user" "start" "hyprpolkitagent"
 spawn-at-startup "/usr/local/bin/ephemeros-ui" "--tutorial-autostart"
