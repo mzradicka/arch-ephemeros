@@ -70,6 +70,7 @@ __all__ = [
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 PFF2_MAGIC = b"PFF2"
+PFF2_FILE_HEADER = b"FILE\x00\x00\x00\x04PFF2"
 
 #: The nine 9-slice suffixes GRUB expects in ``style = "name_*.png"``.
 TILE_CHARS = ("nw", "n", "ne", "w", "c", "e", "sw", "s", "se")
@@ -863,7 +864,13 @@ def _raster_glyph(char: str, scale: int) -> tuple[int, int, int, int, list[int]]
                 line = (line << 1) | bit
         for _ in range(scale):
             rows.append(line)
-    return width, height, xoffset, yoffset, rows
+    return width, height, xoffset, (_BASELINE - bottom) * scale, rows
+
+
+def _pff2_section(tag: bytes, payload: bytes) -> bytes:
+    """Encode a 4-byte ASCII section tag + big-endian uint32 length + payload."""
+
+    return tag + struct.pack(">I", len(payload)) + payload
 
 
 def build_pf2(
@@ -874,54 +881,59 @@ def build_pf2(
     scale: int = FONT_SCALE,
     chars: Sequence[int] = tuple(range(32, 127)),
 ) -> bytes:
-    """Serialise the scaled ASCII grid as a GRUB PFF2 font file."""
+    """Serialise the scaled ASCII grid as a GNU GRUB2 tagged-section PFF2 font."""
 
-    family_bytes = family.encode("ascii")
-    style_bytes = style.encode("ascii")
+    name_str = f"{family} {style} {pixels_per_em}"
     advance = FONT_ADVANCE_COLS * scale
+    ascent = _BASELINE * scale
+    descent = max(1, (_ROWS - _BASELINE - 1) * scale)
     glyphs: list[tuple[int, int, int, int, int, bytes]] = []
+    max_w = 0
+    max_h = 0
     for code in sorted(chars):
         width, height, xoffset, yoffset, rows = _raster_glyph(chr(code), scale)
-        pitch = ((width + 31) // 32) * 4
-        if xoffset < 0 or yoffset < 0:
-            raise ValueError(
-                f"glyph {chr(code)!r} needs a negative bearing; the 5x11 grid keeps "
-                "every bearing >= 0 so PFF2 can store them as uint16"
-            )
-        bitmap = bytearray(pitch * height)
-        for index, line in enumerate(rows):
-            offset = index * pitch
+        max_w = max(max_w, width)
+        max_h = max(max_h, height)
+        total_bits = width * height
+        bitmap = bytearray((total_bits + 7) // 8)
+        bit_pos = 0
+        for line in rows:
             for bit in range(width):
                 if line & (1 << (width - 1 - bit)):
-                    bitmap[offset + bit // 8] |= 0x80 >> (bit % 8)
+                    bitmap[bit_pos // 8] |= 0x80 >> (bit_pos % 8)
+                bit_pos += 1
         glyphs.append((code, width, height, xoffset, yoffset, bytes(bitmap)))
 
-    index_size = len(glyphs) * 8
-    header = struct.pack(
-        ">10I",
-        int.from_bytes(PFF2_MAGIC, "big"),
-        len(family_bytes) + 1,
-        len(style_bytes) + 1,
-        pixels_per_em,
-        _BASELINE * scale,
-        (_ROWS - _BASELINE - 1) * scale,
-        advance,
-        max((entry[1] for entry in glyphs), default=5 * scale),
-        0,
-        len(glyphs),
+    preamble = b"".join(
+        [
+            _pff2_section(b"FILE", PFF2_MAGIC),
+            _pff2_section(b"NAME", name_str.encode("ascii") + b"\x00"),
+            _pff2_section(b"FAMI", family.encode("ascii") + b"\x00"),
+            _pff2_section(b"WEIG", b"normal\x00"),
+            _pff2_section(b"SLAN", style.lower().encode("ascii") + b"\x00"),
+            _pff2_section(b"PTSZ", struct.pack(">H", pixels_per_em)),
+            _pff2_section(b"MAXW", struct.pack(">H", max_w or advance)),
+            _pff2_section(b"MAXH", struct.pack(">H", max_h or ascent + descent)),
+            _pff2_section(b"ASCE", struct.pack(">H", ascent)),
+            _pff2_section(b"DESC", struct.pack(">H", descent)),
+        ]
     )
-    index = bytearray()
+    chix_len = len(glyphs) * 9
+    data_header = b"DATA" + struct.pack(">I", 0xFFFFFFFF)
+    data_start = len(preamble) + 8 + chix_len + len(data_header)
+
+    chix_entries = bytearray()
     body = bytearray()
     for code, width, height, xoffset, yoffset, bitmap in glyphs:
-        # CHIX offsets are relative to the first byte of DATA.
-        index += struct.pack(">2I", code, len(body))
-        body += struct.pack(
-            ">2I5H", len(bitmap), len(bitmap), width, height, xoffset, yoffset, 0
-        )
+        abs_offset = data_start + len(body)
+        chix_entries += struct.pack(">IBI", code, 0, abs_offset)
+        body += struct.pack(">HHhhh", width, height, xoffset, yoffset, advance)
         body += bitmap
-    if len(header) != 40 or len(index) != index_size or not body:
-        raise AssertionError(f"PFF2 layout drift: header {len(header)}B, CHIX {len(index)}B")
-    return header + family_bytes + b"\x00" + style_bytes + b"\x00" + bytes(index) + bytes(body)
+
+    chix_sec = _pff2_section(b"CHIX", bytes(chix_entries))
+    if not preamble.startswith(PFF2_FILE_HEADER) or not body:
+        raise AssertionError("PFF2 build failure: missing FILE section or empty DATA")
+    return preamble + chix_sec + data_header + bytes(body)
 
 
 def _external_pf2(path: Path, size: int) -> bool:
@@ -951,7 +963,7 @@ def _external_pf2(path: Path, size: int) -> bool:
             )
         except (OSError, subprocess.SubprocessError):
             continue
-        if path.is_file() and path.read_bytes(4) == PFF2_MAGIC and path.stat().st_size > 256:
+        if path.is_file() and path.read_bytes()[:12] == PFF2_FILE_HEADER and path.stat().st_size > 256:
             return True
     return False
 
@@ -984,11 +996,16 @@ def render_theme_txt(palette: ThemePalette, *, width: int = 1280, height: int = 
 
 title-text: ""
 title-color: "{palette.fg}"
-title-font: "{FONT_FAMILY} {FONT_STYLE} {FONT_PTSZ + 8}"
+title-font: "{FONT_FAMILY} {FONT_STYLE} {FONT_PTSZ}"
 message-color: "{palette.muted}"
 message-bg-color: "{palette.surface}"
 terminal-font: "{FONT_FAMILY} {FONT_STYLE} {FONT_PTSZ}"
-terminal-block: false
+terminal-box: "panel_*.png"
+terminal-left: "8%"
+terminal-top: "12%"
+terminal-width: "84%"
+terminal-height: "76%"
+terminal-border: "0"
 desktop-image: "background.png"
 desktop-color: "{palette.bg}"
 
@@ -1012,9 +1029,9 @@ desktop-color: "{palette.bg}"
     top = 27%
     width = 76%
     height = 50%
-    item_font = "{FONT_FAMILY} {FONT_STYLE} {FONT_PTSZ + 4}"
+    item_font = "{FONT_FAMILY} {FONT_STYLE} {FONT_PTSZ}"
     item_color = "{palette.fg}"
-    selected_item_font = "{FONT_FAMILY} {FONT_STYLE} {FONT_PTSZ + 4}"
+    selected_item_font = "{FONT_FAMILY} {FONT_STYLE} {FONT_PTSZ}"
     selected_item_color = "{palette.selected_fg}"
     item_pixmap_style = "panel_*.png"
     selected_item_pixmap_style = "select_*.png"
@@ -1042,9 +1059,9 @@ desktop-color: "{palette.bg}"
         fg_color = "{palette.accent}"
         bg_color = "{shade}"
         border_color = "{palette.border}"
+        text_color = "{palette.fg}"
         text = "@TIMEOUT_NOTIFICATION_LONG@"
         font = "{FONT_FAMILY} {FONT_STYLE} {FONT_PTSZ}"
-        align = "center"
     }}
 }}
 

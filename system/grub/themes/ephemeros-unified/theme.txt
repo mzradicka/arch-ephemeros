@@ -6,11 +6,16 @@
 
 title-text: ""
 title-color: "#e5ecf4"
-title-font: "Ephemeros Regular 30"
+title-font: "Ephemeros Regular 22"
 message-color: "#93a4b8"
 message-bg-color: "#1f2630"
 terminal-font: "Ephemeros Regular 22"
-terminal-block: false
+terminal-box: "panel_*.png"
+terminal-left: "8%"
+terminal-top: "12%"
+terminal-width: "84%"
+terminal-height: "76%"
+terminal-border: "0"
 desktop-image: "background.png"
 desktop-color: "#161b22"
 
@@ -34,9 +39,9 @@ desktop-color: "#161b22"
     top = 27%
     width = 76%
     height = 50%
-    item_font = "Ephemeros Regular 26"
+    item_font = "Ephemeros Regular 22"
     item_color = "#e5ecf4"
-    selected_item_font = "Ephemeros Regular 26"
+    selected_item_font = "Ephemeros Regular 22"
     selected_item_color = "#0b1117"
     item_pixmap_style = "panel_*.png"
     selected_item_pixmap_style = "select_*.png"
@@ -64,9 +69,9 @@ desktop-color: "#161b22"
         fg_color = "#6cc4e8"
         bg_color = "#0e1216"
         border_color = "#364254"
+        text_color = "#e5ecf4"
         text = "@TIMEOUT_NOTIFICATION_LONG@"
         font = "Ephemeros Regular 22"
-        align = "center"
     }
 }
 

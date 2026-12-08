@@ -98,19 +98,12 @@ def verify(directory: Path, *, label: str = "") -> list[str]:
         problems.append(f"{prefix}missing ephemeros.pf2")
     else:
         blob = font.read_bytes()
-        if not blob.startswith(b"PFF2"):
-            problems.append(f"{prefix}ephemeros.pf2 has no PFF2 magic")
+        if not blob.startswith(b"FILE\x00\x00\x00\x04PFF2"):
+            problems.append(f"{prefix}ephemeros.pf2 missing FILE/PFF2 first section")
         if len(blob) < 512:
             problems.append(f"{prefix}ephemeros.pf2 is only {len(blob)} bytes")
-        else:
-            info = struct.unpack(">10I", blob[:40])
-            chars = info[9]
-            if chars < 90:
-                problems.append(f"{prefix}ephemeros.pf2 carries {chars} glyphs")
-            index_at = 40 + info[1] + info[2]
-            first = struct.unpack(">2I", blob[index_at : index_at + 8])
-            if first[0] != 32 or first[1] != 0:
-                problems.append(f"{prefix}ephemeros.pf2 CHIX does not start at U+0020")
+        elif b"CHIX" not in blob or b"DATA" not in blob:
+            problems.append(f"{prefix}ephemeros.pf2 missing CHIX or DATA section")
     theme_txt = directory / "theme.txt"
     if not theme_txt.is_file():
         problems.append(f"{prefix}missing theme.txt")

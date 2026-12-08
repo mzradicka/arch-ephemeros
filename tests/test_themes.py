@@ -491,7 +491,7 @@ class SetGrubThemeModeTests(unittest.TestCase):
         for png in ("background.png", "logo.png", "panel_nw.png", "select_se.png"):
             self.assertEqual((self.theme_dir / png).read_bytes()[:8], b"\x89PNG\r\n\x1a\n", png)
         with (self.theme_dir / "ephemeros.pf2").open("rb") as handle:
-            self.assertEqual(handle.read(4), b"PFF2")
+            self.assertEqual(handle.read(12), b"FILE\x00\x00\x00\x04PFF2")
         text = self.theme_txt.read_text(encoding="utf-8")
         self.assertNotIn(";", text)
         self.assertIn('desktop-image: "background.png"', text)
