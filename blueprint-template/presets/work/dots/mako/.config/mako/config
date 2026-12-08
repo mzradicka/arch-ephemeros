@@ -1,0 +1,24 @@
+# ~/.config/mako/config -- work focus sessions (nordic-frost)
+font=JetBrainsMono Nerd Font 10
+layer=overlay
+max-icon-size=48
+width=340
+height=120
+margin=12
+padding=10
+border-size=2
+border-radius=12
+default-timeout=6000
+group-by=app-id
+background-color=#161b22ee
+text-color=#e5ecf4
+border-color=#364254
+progress-color=#6cc4e8
+
+[urgency=low]
+border-color=#364254
+default-timeout=4000
+
+[urgency=critical]
+border-color=#e06c75
+default-timeout=0

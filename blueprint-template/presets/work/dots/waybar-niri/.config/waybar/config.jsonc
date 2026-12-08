@@ -1,0 +1,47 @@
+// ~/.config/waybar/config.jsonc -- work / focus-niri
+{
+  "layer": "top",
+  "position": "top",
+  "height": 32,
+  "spacing": 6,
+  "margin-top": 6,
+  "margin-left": 10,
+  "margin-right": 10,
+  "modules-left": ["niri/workspaces"],
+  "modules-center": ["niri/window", "clock"],
+  "modules-right": ["pulseaudio", "network", "battery", "tray"],
+
+  "niri/workspaces": {
+    "format": "{index}",
+    "on-click": "focus-workspace"
+  },
+  "niri/window": {
+    "format": "{title}",
+    "max-length": 60,
+    "separate-outputs": true
+  },
+  "clock": {
+    "format": "{:%H:%M}",
+    "tooltip-format": "<tt>{calendar}</tt>"
+  },
+  "pulseaudio": {
+    "format": "vol {volume}%",
+    "format-muted": "muted",
+    "on-click": "pavucontrol"
+  },
+  "network": {
+    "format-wifi": "wifi {essid}",
+    "format-ethernet": "eth",
+    "format-disconnected": "offline"
+  },
+  "battery": {
+    "format": "{capacity}%",
+    "states": {
+      "warning": 20,
+      "critical": 10
+    }
+  },
+  "tray": {
+    "spacing": 8
+  }
+}

@@ -1,3 +1,5 @@
 # ~/.config/Kvantum/kvantum.kvconfig -- work
+# Active theme: nordic-frost. The legacy Catppuccin-Mocha-Blue theme remains
+# installed but is no longer selected.
 [General]
-theme=Catppuccin-Mocha-Blue
+theme=ephemeros-nordic-frost

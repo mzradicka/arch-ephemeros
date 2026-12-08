@@ -1,18 +1,19 @@
-# Stock Hyprland desktop: tiling, Waybar and kitty only.
+# Curated plain Hyprland workstation: tiling, Waybar, fuzzel and kitty in nordic-frost.
 name: plain-hyprland
-description: Plain Arch + Hyprland desktop with Waybar and kitty.
+description: Minimal Hyprland workstation styled with the Ephemeros nordic-frost palette.
 
 packages:
   pacman:
     - hyprland
     - waybar
+    - fuzzel
     - kitty
-    - wofi
     - pavucontrol
     - xdg-desktop-portal-hyprland
     - hyprpolkitagent
     - qt5-wayland
     - qt6-wayland
+    - ttf-jetbrains-mono-nerd
   aur: []
   flatpak: []
 

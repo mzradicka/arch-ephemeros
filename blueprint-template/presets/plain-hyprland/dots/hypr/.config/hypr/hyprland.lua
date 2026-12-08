@@ -1,4 +1,5 @@
 -- ~/.config/hypr/hyprland.lua -- plain-hyprland (Hyprland 0.57+)
+-- Curated minimal layout in the Ephemeros nordic-frost palette.
 
 hl.monitor({
     output   = "",
@@ -21,18 +22,49 @@ end)
 
 hl.config({
     general = {
-        gaps_in     = 5,
-        gaps_out    = 10,
-        border_size = 2,
-        layout      = "dwindle",
+        gaps_in          = 6,
+        gaps_out         = 12,
+        border_size      = 2,
+        resize_on_border = true,
+        layout           = "dwindle",
+        col = {
+            active_border   = "rgba(6cc4e8ff)",
+            inactive_border = "rgba(364254cc)",
+        },
     },
     decoration = {
-        rounding = 8,
+        rounding         = 8,
+        active_opacity   = 1.0,
+        inactive_opacity = 0.95,
+        blur = {
+            enabled = true,
+            size    = 5,
+            passes  = 3,
+        },
+        shadow = {
+            enabled = true,
+            range   = 24,
+            color   = 0xaa0b1117,
+        },
     },
     animations = { enabled = true },
+    dwindle = {
+        pseudotile     = true,
+        preserve_split = true,
+    },
+    master = {
+        new_status = "master",
+        mfact      = 0.55,
+    },
+    misc = {
+        disable_hyprland_logo    = true,
+        disable_splash_rendering = true,
+        force_default_wallpaper  = 0,
+    },
     input = {
         kb_layout    = "us",
         follow_mouse = 1,
+        sensitivity  = 0,
         touchpad = {
             natural_scroll = true,
         },
@@ -40,12 +72,13 @@ hl.config({
 })
 
 hl.bind(mainMod .. " + Return", hl.dsp.exec_cmd("kitty"))
+hl.bind(mainMod .. " + D",      hl.dsp.exec_cmd("fuzzel"))
 hl.bind(mainMod .. " + P",      hl.dsp.exec_cmd("ephemeros-ui"))
-hl.bind(mainMod .. " + D",      hl.dsp.exec_cmd("wofi --show drun"))
 hl.bind(mainMod .. " + Q",      hl.dsp.window.close())
-hl.bind(mainMod .. " + M",      hl.dsp.exec_cmd("command -v hyprshutdown >/dev/null 2>&1 && hyprshutdown || hyprctl dispatch 'hl.dsp.exit()'"))
+hl.bind(mainMod .. " + M",      hl.dsp.exec_cmd("command -v hyprshutdown >/dev/null 2>&1 && hyprshutdown || hyprctl dispatch exit"))
 hl.bind(mainMod .. " + F",      hl.dsp.exec_cmd("hyprctl dispatch fullscreen 0"))
 hl.bind(mainMod .. " + V",      hl.dsp.window.float({ action = "toggle" }))
+hl.bind(mainMod .. " + J",      hl.dsp.layout("togglesplit"))
 
 hl.bind(mainMod .. " + left",  hl.dsp.focus({ direction = "left" }))
 hl.bind(mainMod .. " + right", hl.dsp.focus({ direction = "right" }))

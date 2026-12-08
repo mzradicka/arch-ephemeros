@@ -1,6 +1,8 @@
-# Workstation desktop: KDE Plasma or GNOME in Catppuccin Mocha Dark.
+# Workstation desktop: Plasma, GNOME or a focus tiling session.
+# Active theme is the Ephemeros nordic-frost palette (ephemeros.palettes);
+# the legacy Catppuccin Mocha drops stay on disk for reference only.
 name: work
-description: Plasma or GNOME workstation themed with Catppuccin Mocha Dark.
+description: Plasma, GNOME and focus Niri/Hyprland sessions themed with nordic-frost.
 
 packages:
   pacman:
@@ -11,8 +13,18 @@ packages:
     - gnome
     - gnome-tweaks
     - nautilus
+    - niri
+    - hyprland
+    - waybar
+    - fuzzel
+    - mako
+    - tmux
+    - neovim
     - kitty
     - git
+    - wl-clipboard
+    - xdg-desktop-portal-hyprland
+    - hyprpolkitagent
     - ttf-jetbrains-mono-nerd
   aur: []
   flatpak: []
@@ -25,6 +37,14 @@ dot_packages:
   - gtk
   - kitty
   - git
+  - niri
+  - waybar-niri
+  - hypr
+  - waybar
+  - fuzzel
+  - mako
+  - tmux
+  - nvim
 
 services: []
 
@@ -32,11 +52,13 @@ default_session: plasma
 sessions:
   - plasma
   - gnome
+  - niri
+  - hyprland
 
 shell_variants:
   plasma:
     session: plasma
-    description: KDE Plasma with Kvantum and Konsole.
+    description: KDE Plasma re-tinted with the nordic-frost palette.
     dot_packages:
       - plasma
       - kvantum
@@ -44,9 +66,33 @@ shell_variants:
       - git
   gnome:
     session: gnome
-    description: GNOME Shell with GTK 3/4 Catppuccin theming.
+    description: GNOME Shell with nordic-frost GTK 3/4 overrides.
     dot_packages:
       - gnome
       - gtk
       - kitty
+      - git
+  focus-niri:
+    session: niri
+    description: Scrolling-tiling Niri workstation in nordic-frost.
+    dot_packages:
+      - niri
+      - waybar-niri
+      - fuzzel
+      - mako
+      - kitty
+      - tmux
+      - nvim
+      - git
+  focus-hyprland:
+    session: hyprland
+    description: Dynamic-tiling Hyprland workstation in nordic-frost.
+    dot_packages:
+      - hypr
+      - waybar
+      - fuzzel
+      - mako
+      - kitty
+      - tmux
+      - nvim
       - git
