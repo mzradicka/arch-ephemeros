@@ -254,39 +254,39 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: dist
-          path: dist
+          path: dist-release
 
       - name: Download the release notes
         uses: actions/download-artifact@v4
         with:
           name: notes
-          path: notes
+          path: notes-release
 
       - name: Download the ISO artifact (may be absent)
         uses: actions/download-artifact@v4
         continue-on-error: true
         with:
           name: iso
-          path: iso
+          path: iso-release
 
       - name: Collect release files and SHA256SUMS
         run: |
-          mkdir -p dist
-          if [ -d iso ] && [ -n "$(ls -A iso 2>/dev/null)" ]; then
-            cp -a iso/. dist/
+          mkdir -p dist-release
+          if [ -d iso-release ] && [ -n "$(ls -A iso-release 2>/dev/null)" ]; then
+            find iso-release -type f -exec cp -t dist-release/ {} +
           else
             echo "::notice::no ISO artifact produced by the container job; releasing install.sh + checksums only"
           fi
-          rm -rf iso
-          (cd dist && rm -f SHA256SUMS && sha256sum -- * > SHA256SUMS)
-          ls -l dist
+          rm -rf iso-release
+          (cd dist-release && rm -f SHA256SUMS && sha256sum -- * > SHA256SUMS)
+          ls -l dist-release
 
       - name: Publish the release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.event.inputs.tag_name || github.ref_name }}
-          body_path: notes/RELEASE-NOTES.md
-          files: dist/*
+          body_path: notes-release/RELEASE-NOTES.md
+          files: dist-release/*
           fail_on_unmatched_files: false
           generate_release_notes: false
           prerelease: ${{ github.event.inputs.prerelease == 'true' }}
