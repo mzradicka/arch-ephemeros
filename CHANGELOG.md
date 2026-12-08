@@ -11,6 +11,30 @@ CLI surface and blueprint schema.
 
 - Nothing yet. Add entries under `Unreleased` between releases.
 
+## [0.3.0] - 2026-12-08
+
+The usability, custom-theme, and graphical-installer release: Control Center commands and unprivileged permissions work cleanly out of the box, the entire UI/onboarding tour is redesigned, dual-compositor `ephemeros-dots` launches alongside a 4-palette non-mocha suite and bespoke GRUB theme, and the Live ISO boots directly into a Calamares-grade PySide6 installer.
+
+### Added
+
+- **Unified `ephemeros-dots` (Hyprland + Niri)** (`mzradicka/ephemeros-dots`): Caelestia + Lucid hybrid dotfiles shipped as the default `casual` shell variant with parity keybinds, dual-compositor Waybar, Fuzzel, SwayNC, Kitty, and `ephemeros-dots-settings` (live look/palette editor + editable commands & keybinds).
+- **4-palette adaptive theme engine & custom GRUB theme** (`src/ephemeros/palettes.py`, `src/ephemeros/grub_assets.py`): `Editorial Light`, `Nordic Frost` (default), `Terracotta Warm`, and `Midnight Indigo` palettes rendered to pure-Python GRUB gfxmenu artwork (`background.png`, `logo.png`, 9-slice cards/highlight pills, tagged-section PFF2 font), SDDM, GTK 3/4, KDE/Kvantum/Konsole, Kitty, Waybar, and Fuzzel (`ephemeros-ctl theme list|status|apply`).
+- **Integrated `work` preset & curated `plain-hyprland`**: `focus-niri` is integrated directly into `work` alongside new `focus-hyprland`, custom-themed `gnome` and `plasma` profiles; `plain-hyprland` now ships a clean curated minimal compositor setup instead of bare defaults.
+- **Calamares-grade Live ISO graphical installer** (`src/ephemeros/installer_gui.py`, `ephemeros-installer`): 7-step PySide6 wizard (`Welcome`, `Region & Keyboard`, `Btrfs Storage`, `User Account`, `Preset & Palette`, `Summary`, `Live Install & Reboot`) autostarted inside a minimal `labwc` Wayland session on `tty1` while keeping headless `ttyS0` E2E intact.
+- **Redesigned Control Center & Tutorial** (`src/ephemeros/gui.py`): 5-section navigation rail (`Overview`, `Sessions & Dots`, `Themes & Boot`, `Packages & Persistence`, `Updates & Sync`), live multi-palette QSS (`build_qss`), status pills, `ephemeros-dots-settings` launcher, actionable error banner + log drawer, and rebuilt 4-card `TutorialDialog`.
+
+### Fixed
+
+- `get_installed_pacman`: handle `pacman -Qqm` exit code `1` with zero foreign packages so `ephemeros-ctl diff` no longer fails on clean installs.
+- Unprivileged `ephemeros-ctl status` & `dots apply`: degrade gracefully when `/mnt/ephemeros-top` is unmounted or unprivileged, preserve `wheel` `2775` permissions on shared blueprint/dots state dirs, and resolve the invoking user's `$HOME` (`PKEXEC_UID` / `SUDO_USER`) instead of `/root` on `pkexec session switch`.
+- Switch `casual` wallpaper management from missing `swww`/AUR `wlogout` to official Arch `awww` (with `swww` fallback) and move `wlogout` to AUR.
+- Fix Hyprland 0.57 `hl.curve` (2-point pairs), `hl.animation` (single table), `hl.layer_rule` (`match.namespace`) Lua API syntax and export `QT_QPA_PLATFORM="wayland;xcb"` system-wide.
+
+### Changed
+
+- Simplified GitHub Releases (`release.yml`) to attach focused artifacts (`.iso`, `.iso.sha256`, `install.sh`, `SHA256SUMS`) and pull release notes directly from this changelog.
+- Updated README with real VM captures across GRUB, SDDM, `ephemeros-dots`, `ephemeros-ui`, `TutorialDialog`, `ephemeros-dots-settings`, and `ephemeros-installer`.
+
 ## [0.2.0] - 2026-12-08
 
 The themed release: GRUB becomes the default bootloader with switchable

@@ -52,6 +52,7 @@ jobs:
           bash -n install.sh scripts/bootstrap.sh scripts/build-iso.sh scripts/vm-test.sh
           system/mkinitcpio/install/ephemeros system/mkinitcpio/hooks/ephemeros
           iso/profiledef.sh iso/airootfs/usr/local/bin/ephemeros-live-setup
+          iso/airootfs/usr/local/bin/ephemeros-live-gui
 
       - name: Unit tests (unittest, Qt offscreen)
         run: QT_QPA_PLATFORM=offscreen PYTHONPATH=src python3 -m unittest discover -s tests -v
