@@ -462,7 +462,11 @@ class DotfileSyntaxTests(unittest.TestCase):
                 continue
             with self.subTest(file=str(path.relative_to(BLUEPRINT))):
                 text = path.read_text(encoding="utf-8")
-                self.assertIn("vim.opt", text)
+                if path.name == "hyprland.lua":
+                    self.assertIn("hl.config", text)
+                    assert_braces_balanced(path)
+                else:
+                    self.assertIn("vim.opt", text)
                 assert_balanced_parens(path)
 
 

@@ -461,7 +461,7 @@ else
   done
   chrun /usr/local/bin/ephemeros-ctl sddm switch "$SDDM_THEME"
   mkdir -p "$TARGET/persist/blueprint/.upstream"
-  git clone --depth 1 https://github.com/Sn3akyy1/lucid.git "$TARGET/persist/blueprint/.upstream/lucid" >/dev/null 2>&1 || true
+  git clone --depth 1 --filter=blob:none --no-checkout https://github.com/Sn3akyy1/lucid.git "$TARGET/persist/blueprint/.upstream/lucid" >/dev/null 2>&1 || true
   git clone --depth 1 https://github.com/caelestia-dots/shell.git "$TARGET/persist/blueprint/.upstream/caelestia" >/dev/null 2>&1 || true
 fi
 if (( VM_SERIAL )); then
